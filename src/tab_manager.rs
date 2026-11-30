@@ -517,6 +517,10 @@ impl TabManager {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .spawn_shell_with_path(shell_path, cols, rows, session.clone());
+                // 本地 shell 已同步拉起：与普通本地标签保持一致标为 Connected，
+                // 否则会话结束事件会被 “只有 Connected 才处理” 的校验丢弃，
+                // 分屏里 exit 后既不显示结束卡片也不会自动关闭面板。
+                pane.status = PaneStatus::Connected;
                 SplitPanePlan::Local {
                     tab_id: tab.id.clone(),
                     pane_id: pane_id.clone(),
@@ -572,6 +576,44 @@ impl TabManager {
                     tab_id: tab.id.clone(),
                     pane_id,
                     active_pane_id: suggested_active,
+                }
+            }
+        }
+    }
+
+    /// 关闭指定标签页里的指定面板（不要求它是活动面板）。
+    ///
+    /// 关的不是活动面板时保持原活动面板不变；`layout.close` 会把活动面板改成
+    /// 被关面板的邻居，这里再切回去。
+    pub fn close_pane(&mut self, tab_id: &str, pane_id: &str) -> CloseActivePaneResult {
+        let Some(index) = self.find_by_id(tab_id) else {
+            return CloseActivePaneResult::NotTerminal;
+        };
+        let tab = &mut self.tabs[index];
+        if !tab.tab_type.is_terminal() {
+            return CloseActivePaneResult::NotTerminal;
+        }
+        let previous_active = tab.active_pane_id().to_string();
+        let was_active = previous_active == pane_id;
+        match tab.layout.close(pane_id) {
+            CloseLayoutPaneResult::NotFound => CloseActivePaneResult::NotTerminal,
+            CloseLayoutPaneResult::LastPane => CloseActivePaneResult::CloseTab,
+            CloseLayoutPaneResult::Closed {
+                mut removed,
+                suggested_active,
+            } => {
+                removed.completion.cancel_pending_fill();
+                shutdown_terminal(&removed.terminal);
+                let active_pane_id = if was_active {
+                    suggested_active
+                } else {
+                    tab.layout.set_active(&previous_active);
+                    previous_active
+                };
+                CloseActivePaneResult::Closed {
+                    tab_id: tab.id.clone(),
+                    pane_id: pane_id.to_string(),
+                    active_pane_id,
                 }
             }
         }

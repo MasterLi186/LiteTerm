@@ -824,7 +824,28 @@ impl App {
             self.remove_sftp_pane(pane_id);
         }
         self.invalidate_completion_popup_snapshot();
+        // 分屏中的子面板结束（例如在里面 exit）：直接关掉这个子面板，和常见终端一致；
+        // 只有标签页最后一个面板结束才保留“会话结束”卡片，让用户选择重新打开或关闭。
+        if self.tab_manager.tabs[index].panes().len() > 1 {
+            self.close_ended_pane(tab_id, pane_id);
+        }
         true
+    }
+
+    /// 面板进程结束后直接关闭该面板，并清理录制/日志/输入法/鼠标手势相关状态。
+    fn close_ended_pane(&mut self, tab_id: &str, pane_id: &str) {
+        let _ = self.recordings.stop(pane_id);
+        let _ = self.terminal_logs.stop(pane_id);
+        self.remove_zmodem_pane(pane_id);
+        self.remove_sftp_pane(pane_id);
+        self.clear_terminal_ime_composition();
+        self.cancel_left_mouse_gesture();
+        if let tab_manager::CloseActivePaneResult::Closed { .. } =
+            self.tab_manager.close_pane(tab_id, pane_id)
+        {
+            self.refresh_pane_layout();
+            self.invalidate_completion_popup_snapshot();
+        }
     }
 
     /// 对已结束/失败的面板执行“重新打开 / 重连”。Enter 与弹窗主按钮都走这里。
