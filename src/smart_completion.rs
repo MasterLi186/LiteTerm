@@ -606,7 +606,14 @@ impl CompletionState {
         {
             self.candidate_cache_key_build_count += 1;
         }
-        self.candidates = rank_candidates(&self.history, prefix);
+        // 末尾是空白表示正在输入新参数、当前词为空：这时按 Tab 应交给
+        // Bash 做路径/参数补全，而不是把一条历史命令整行填进来
+        // （例如 `cd ` + Tab 应补全当前目录下的子目录）。
+        self.candidates = if prefix.ends_with(char::is_whitespace) {
+            Vec::new()
+        } else {
+            rank_candidates(&self.history, prefix)
+        };
         self.candidate_cache_key = Some(cache_key);
         self.selected = self.selected.min(self.candidates.len().saturating_sub(1));
         true
