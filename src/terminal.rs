@@ -22,7 +22,12 @@ use crate::smart_completion::CompletionSessionKey;
 
 type Processor = alacritty_terminal::vte::ansi::Processor<StdSyncHandler>;
 
-const SEMANTIC_SELECTION_DELIMITERS: &str = ",;│`|:&\"' ()[]{}<>\t（）【】「」『』《》〈〉，。；：";
+/// 双击选词的边界字符（传给 alacritty 的 `semantic_escape_chars`）。
+///
+/// 刻意不包含 ASCII `:`：Terminator 双击时会把 `u:object_r:unlabeled:s0`、
+/// `host:port`、`user:group` 这类带冒号的 token 整体选中；把 `:` 当边界只能
+/// 选中冒号之间的一段。中文冒号 `：` 仍作为句子标点保留。
+const SEMANTIC_SELECTION_DELIMITERS: &str = ",;│`|&\"' ()[]{}<>\t（）【】「」『』《》〈〉，。；：";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalSelectionKind {
