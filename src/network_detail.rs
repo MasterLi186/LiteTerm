@@ -1,26 +1,21 @@
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io::Read;
 #[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::monitor::{MonitorKey, NetIfaceInfo};
 
 pub(crate) const MAX_NETWORK_DETAIL_BYTES: usize = 512 * 1024;
-pub(crate) const NETWORK_DETAIL_COMMAND: &str = "LC_ALL=C; export LC_ALL; printf '%s\\n' '===IP==='; ip -4 -o addr show 2>/dev/null | awk '{print $2, $4}'; printf '%s\\n' '===SS==='; ss -Htnp4 2>/dev/null";
+pub(crate) const NETWORK_DETAIL_COMMAND: &str = "LC_ALL=C; export LC_ALL; printf '%s\\n' '===IP==='; ip -4 -o addr show 2>/dev/null | awk '{print $2, $4}'; printf '%s\\n' '===SS==='; ss -Htnp4i 2>/dev/null";
 
-const BACKGROUND: egui::Color32 = egui::Color32::from_rgb(0x0d, 0x11, 0x17);
-const PANEL: egui::Color32 = egui::Color32::from_rgb(0x16, 0x1b, 0x22);
-const PANEL_ALT: egui::Color32 = egui::Color32::from_rgb(0x21, 0x26, 0x2d);
-const BORDER: egui::Color32 = egui::Color32::from_rgb(0x30, 0x36, 0x3d);
-const TEXT: egui::Color32 = egui::Color32::from_rgb(0xe6, 0xed, 0xf3);
-const MUTED: egui::Color32 = egui::Color32::from_rgb(0x8b, 0x94, 0x9e);
-const DIM: egui::Color32 = egui::Color32::from_rgb(0x48, 0x4f, 0x58);
-const CYAN: egui::Color32 = egui::Color32::from_rgb(0x00, 0xd4, 0xff);
-const GREEN: egui::Color32 = egui::Color32::from_rgb(0x3f, 0xb9, 0x50);
-const RED: egui::Color32 = egui::Color32::from_rgb(0xf8, 0x51, 0x49);
-const YELLOW: egui::Color32 = egui::Color32::from_rgb(0xd2, 0x99, 0x22);
+/// 进程流量表格的自动采样间隔。
+const AUTO_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
+mod ui;
+pub use ui::render;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetConnection {
@@ -31,10 +26,25 @@ pub struct NetConnection {
     pub process: String,
 }
 
+/// 单个进程的累计收发字节数（采样时刻的快照）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessTraffic {
+    pub pid: u32,
+    pub process: String,
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NetworkDetailSnapshot {
     pub interface_addresses: BTreeMap<String, Vec<String>>,
     pub connections: Vec<NetConnection>,
+    /// 采样到的进程累计流量；为空时看 `process_traffic_error`。
+    pub process_traffic: Vec<ProcessTraffic>,
+    /// 进程流量不可用时的提示（如 Windows 未提权）。
+    pub process_traffic_error: Option<String>,
+    /// 当前平台是否支持连接列表（macOS 暂只提供进程流量）。
+    pub connections_supported: bool,
 }
 
 impl NetworkDetailSnapshot {
@@ -74,6 +84,37 @@ impl SortDirection {
     }
 }
 
+/// 进程流量表的排序字段。默认按总速率（上行+下行）从高到低，
+/// 便于直接看到当前最吃带宽的进程。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrafficSortKey {
+    Process,
+    Pid,
+    TxRate,
+    RxRate,
+    TotalRate,
+}
+
+impl TrafficSortKey {
+    fn default_direction(self) -> SortDirection {
+        match self {
+            Self::Process | Self::Pid => SortDirection::Ascending,
+            Self::TxRate | Self::RxRate | Self::TotalRate => SortDirection::Descending,
+        }
+    }
+}
+
+/// 由相邻两次累计快照计算出的进程速率。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProcessTrafficRate {
+    pub pid: u32,
+    pub process: String,
+    pub tx_rate: f64,
+    pub rx_rate: f64,
+    pub tx_total: u64,
+    pub rx_total: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NetworkDetailAction {
     Refresh { request_id: u64 },
@@ -91,9 +132,14 @@ pub struct NetworkDetailState {
     interface_rates: BTreeMap<String, NetworkInterfaceRate>,
     sort_key: NetworkSortKey,
     sort_direction: SortDirection,
+    traffic_sort_key: TrafficSortKey,
+    traffic_sort_direction: SortDirection,
+    process_traffic: Vec<ProcessTrafficRate>,
+    previous_traffic: Vec<ProcessTraffic>,
+    previous_traffic_at: Option<Instant>,
+    last_request_at: Option<Instant>,
     next_request_id: u64,
     pending_request_id: Option<u64>,
-    has_requested: bool,
     snapshot: Option<NetworkDetailSnapshot>,
     error: Option<String>,
 }
@@ -106,6 +152,9 @@ impl fmt::Debug for NetworkDetailState {
             .field("interface_rate_count", &self.interface_rates.len())
             .field("sort_key", &self.sort_key)
             .field("sort_direction", &self.sort_direction)
+            .field("traffic_sort_key", &self.traffic_sort_key)
+            .field("traffic_sort_direction", &self.traffic_sort_direction)
+            .field("process_traffic_len", &self.process_traffic.len())
             .field("next_request_id", &self.next_request_id)
             .field("pending_request_id", &self.pending_request_id)
             .field(
@@ -128,9 +177,14 @@ impl NetworkDetailState {
             interface_rates: BTreeMap::new(),
             sort_key: NetworkSortKey::Process,
             sort_direction: SortDirection::Ascending,
+            traffic_sort_key: TrafficSortKey::TotalRate,
+            traffic_sort_direction: SortDirection::Descending,
+            process_traffic: Vec::new(),
+            previous_traffic: Vec::new(),
+            previous_traffic_at: None,
+            last_request_at: None,
             next_request_id: 1,
             pending_request_id: None,
-            has_requested: false,
             snapshot: None,
             error: None,
         }
@@ -186,6 +240,53 @@ impl NetworkDetailState {
         }
     }
 
+    pub fn traffic_sort_key(&self) -> TrafficSortKey {
+        self.traffic_sort_key
+    }
+
+    pub fn traffic_sort_direction(&self) -> SortDirection {
+        self.traffic_sort_direction
+    }
+
+    pub fn select_traffic_sort(&mut self, key: TrafficSortKey) {
+        if self.traffic_sort_key == key {
+            self.traffic_sort_direction = self.traffic_sort_direction.toggle();
+        } else {
+            self.traffic_sort_key = key;
+            self.traffic_sort_direction = key.default_direction();
+        }
+    }
+
+    /// 按当前排序设置返回进程流量行（克隆，量级很小）。
+    pub fn visible_process_traffic(&self) -> Vec<ProcessTrafficRate> {
+        let mut rows = self.process_traffic.clone();
+        rows.sort_by(|left, right| {
+            let ordering = match self.traffic_sort_key {
+                TrafficSortKey::Process => left.process.cmp(&right.process),
+                TrafficSortKey::Pid => left.pid.cmp(&right.pid),
+                TrafficSortKey::TxRate => left.tx_rate.total_cmp(&right.tx_rate),
+                TrafficSortKey::RxRate => left.rx_rate.total_cmp(&right.rx_rate),
+                TrafficSortKey::TotalRate => {
+                    (left.tx_rate + left.rx_rate).total_cmp(&(right.tx_rate + right.rx_rate))
+                }
+            };
+            match self.traffic_sort_direction {
+                SortDirection::Ascending => ordering,
+                SortDirection::Descending => ordering.reverse(),
+            }
+        });
+        rows
+    }
+
+    /// 页面可见时按固定间隔自动采样；出错或请求挂起时暂停。
+    pub fn auto_refresh_due(&self, now: Instant) -> bool {
+        self.error.is_none()
+            && self.pending_request_id.is_none()
+            && self
+                .last_request_at
+                .is_none_or(|at| now.duration_since(at) >= AUTO_REFRESH_INTERVAL)
+    }
+
     pub fn pending_request_id(&self) -> Option<u64> {
         self.pending_request_id
     }
@@ -205,7 +306,7 @@ impl NetworkDetailState {
         let request_id = self.next_request_id;
         self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
         self.pending_request_id = Some(request_id);
-        self.has_requested = true;
+        self.last_request_at = Some(Instant::now());
         self.error = None;
         Some(NetworkDetailAction::Refresh { request_id })
     }
@@ -229,6 +330,7 @@ impl NetworkDetailState {
         self.pending_request_id = None;
         match result {
             Ok(snapshot) => {
+                self.update_process_traffic(&snapshot);
                 if self.selected_interface.is_none() {
                     self.selected_interface = snapshot.interfaces().next().map(str::to_string);
                 }
@@ -240,6 +342,55 @@ impl NetworkDetailState {
             }
         }
         true
+    }
+
+    fn update_process_traffic(&mut self, snapshot: &NetworkDetailSnapshot) {
+        if snapshot.process_traffic_error.is_some() || snapshot.process_traffic.is_empty() {
+            self.process_traffic.clear();
+            self.previous_traffic.clear();
+            self.previous_traffic_at = None;
+            return;
+        }
+        let now = Instant::now();
+        let elapsed = self
+            .previous_traffic_at
+            .map(|at| now.duration_since(at).as_secs_f64())
+            .unwrap_or(0.0);
+        let previous: HashMap<(u32, &str), &ProcessTraffic> = self
+            .previous_traffic
+            .iter()
+            .map(|traffic| ((traffic.pid, traffic.process.as_str()), traffic))
+            .collect();
+        let mut rows = Vec::with_capacity(snapshot.process_traffic.len());
+        for current in &snapshot.process_traffic {
+            let (sent, received) = previous
+                .get(&(current.pid, current.process.as_str()))
+                .map(|previous| {
+                    (
+                        current.bytes_sent.saturating_sub(previous.bytes_sent),
+                        current
+                            .bytes_received
+                            .saturating_sub(previous.bytes_received),
+                    )
+                })
+                .unwrap_or((0, 0));
+            let (tx_rate, rx_rate) = if elapsed > 0.0 {
+                (sent as f64 / elapsed, received as f64 / elapsed)
+            } else {
+                (0.0, 0.0)
+            };
+            rows.push(ProcessTrafficRate {
+                pid: current.pid,
+                process: current.process.clone(),
+                tx_rate,
+                rx_rate,
+                tx_total: current.bytes_sent,
+                rx_total: current.bytes_received,
+            });
+        }
+        self.process_traffic = rows;
+        self.previous_traffic = snapshot.process_traffic.clone();
+        self.previous_traffic_at = Some(now);
     }
 
     pub fn reset_target(&mut self, target: MonitorKey, initial_interface: Option<String>) {
@@ -338,7 +489,19 @@ pub(crate) fn collect_local() -> Result<NetworkDetailSnapshot, String> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+#[path = "network_detail/platform_macos.rs"]
+mod platform_macos;
+#[cfg(target_os = "macos")]
+pub(crate) use platform_macos::collect_local;
+
+#[cfg(target_os = "windows")]
+#[path = "network_detail/platform_windows.rs"]
+mod platform_windows;
+#[cfg(target_os = "windows")]
+pub(crate) use platform_windows::collect_local;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub(crate) fn collect_local() -> Result<NetworkDetailSnapshot, String> {
     Err("当前平台暂不支持本机网络连接详情；远端 Linux 主机仍可查看".to_string())
 }
@@ -377,11 +540,85 @@ pub fn parse_network_detail(output: &str) -> Result<NetworkDetailSnapshot, Strin
         }
     }
 
-    let connections = ss_section.lines().filter_map(parse_ss_connection).collect();
+    // `ss -i` 会在每条连接后附加一行缩进的 TCP 信息（含累计字节数），
+    // 这里按行归组：非缩进行是连接，缩进行补充上一条连接的字节计数。
+    let mut parsed = Vec::<ParsedConnection>::new();
+    for line in ss_section.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.starts_with(char::is_whitespace) {
+            if let Some(last) = parsed.last_mut() {
+                apply_ss_info(line, last);
+            }
+            continue;
+        }
+        if let Some(connection) = parse_ss_connection(line) {
+            parsed.push(ParsedConnection {
+                connection,
+                bytes_sent: 0,
+                bytes_received: 0,
+            });
+        }
+    }
+    let process_traffic = aggregate_process_traffic(&parsed);
+    let connections = parsed.into_iter().map(|parsed| parsed.connection).collect();
     Ok(NetworkDetailSnapshot {
         interface_addresses,
         connections,
+        process_traffic,
+        process_traffic_error: None,
+        connections_supported: true,
     })
+}
+
+struct ParsedConnection {
+    connection: NetConnection,
+    bytes_sent: u64,
+    bytes_received: u64,
+}
+
+fn apply_ss_info(line: &str, parsed: &mut ParsedConnection) {
+    for token in line.split_whitespace() {
+        if let Some(value) = token.strip_prefix("bytes_sent:") {
+            if let Ok(value) = value.parse() {
+                parsed.bytes_sent = value;
+            }
+        } else if let Some(value) = token.strip_prefix("bytes_received:") {
+            if let Ok(value) = value.parse() {
+                parsed.bytes_received = value;
+            }
+        }
+    }
+}
+
+/// 按 PID + 进程名聚合各 TCP socket 的累计字节数。无法读取 pid 的连接
+/// （其他用户的 socket）不参与聚合。
+fn aggregate_process_traffic(connections: &[ParsedConnection]) -> Vec<ProcessTraffic> {
+    let mut totals: BTreeMap<(u32, String), (u64, u64)> = BTreeMap::new();
+    for parsed in connections {
+        let (Some(pid), false) = (parsed.connection.pid, parsed.connection.process.is_empty())
+        else {
+            continue;
+        };
+        let entry = totals
+            .entry((pid, parsed.connection.process.clone()))
+            .or_default();
+        entry.0 = entry.0.saturating_add(parsed.bytes_sent);
+        entry.1 = entry.1.saturating_add(parsed.bytes_received);
+    }
+    totals
+        .into_iter()
+        .filter(|(_, (sent, received))| *sent > 0 || *received > 0)
+        .map(
+            |((pid, process), (bytes_sent, bytes_received))| ProcessTraffic {
+                pid,
+                process,
+                bytes_sent,
+                bytes_received,
+            },
+        )
+        .collect()
 }
 
 fn normalize_interface_name(interface: &str) -> &str {
@@ -493,365 +730,6 @@ fn compare_connections(
         NetworkSortKey::RemoteAddress => left.remote_address.cmp(&right.remote_address),
         NetworkSortKey::Pid => left.pid.cmp(&right.pid),
         NetworkSortKey::Process => left.process.cmp(&right.process),
-    }
-}
-
-pub fn render(ctx: &egui::Context, state: &mut NetworkDetailState) -> Vec<NetworkDetailAction> {
-    let mut actions = Vec::new();
-    if !state.has_requested {
-        if let Some(action) = state.request_refresh() {
-            actions.push(action);
-        }
-    }
-    egui::CentralPanel::default()
-        .frame(
-            egui::Frame::new()
-                .fill(BACKGROUND)
-                .inner_margin(egui::Margin::same(0)),
-        )
-        .show(ctx, |ui| {
-            render_toolbar(ui, state, &mut actions);
-            render_request_state(ui, state);
-            render_table(ui, state);
-        });
-    actions
-}
-
-fn render_toolbar(
-    ui: &mut egui::Ui,
-    state: &mut NetworkDetailState,
-    actions: &mut Vec<NetworkDetailAction>,
-) {
-    egui::Frame::new()
-        .fill(PANEL)
-        .stroke(egui::Stroke::new(1.0, BORDER))
-        .inner_margin(egui::Margin::symmetric(10, 6))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(if crate::i18n::is_english() {
-                        format!("Network connections - {}", state.target.status_text())
-                    } else {
-                        format!("网络连接 - {}", state.target.status_text())
-                    })
-                    .strong()
-                    .color(TEXT),
-                );
-
-                let interfaces = state
-                    .snapshot
-                    .as_ref()
-                    .map(|snapshot| {
-                        snapshot
-                            .interfaces()
-                            .map(str::to_string)
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                if !interfaces.is_empty() {
-                    ui.label(
-                        egui::RichText::new(crate::i18n::tr("网卡").into_owned())
-                            .size(10.0)
-                            .color(MUTED),
-                    );
-                    let selected = state
-                        .selected_interface
-                        .as_deref()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| crate::i18n::tr("全部").into_owned());
-                    egui::ComboBox::from_id_salt("network_detail_interface")
-                        .selected_text(selected)
-                        .width(130.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut state.selected_interface,
-                                None,
-                                crate::i18n::tr("全部").into_owned(),
-                            );
-                            for interface in interfaces {
-                                let label = state
-                                    .snapshot
-                                    .as_ref()
-                                    .and_then(|snapshot| snapshot.primary_address(&interface))
-                                    .map(|address| format!("{interface} ({address})"))
-                                    .unwrap_or_else(|| interface.clone());
-                                ui.selectable_value(
-                                    &mut state.selected_interface,
-                                    Some(interface),
-                                    label,
-                                );
-                            }
-                        });
-                }
-
-                match state.selected_rates() {
-                    Some(rates) => {
-                        ui.label(
-                            egui::RichText::new(format!("↑ {}/s", format_rate(rates.tx_rate)))
-                                .size(10.0)
-                                .color(GREEN),
-                        );
-                        ui.label(
-                            egui::RichText::new(format!("↓ {}/s", format_rate(rates.rx_rate)))
-                                .size(10.0)
-                                .color(CYAN),
-                        );
-                    }
-                    None => {
-                        ui.label(egui::RichText::new("↑ —/s").size(10.0).color(DIM));
-                        ui.label(egui::RichText::new("↓ —/s").size(10.0).color(DIM));
-                    }
-                }
-
-                let count = state.visible_connections().len();
-                ui.label(
-                    egui::RichText::new(if crate::i18n::is_english() {
-                        format!("{count} connections")
-                    } else {
-                        format!("{count} 条连接")
-                    })
-                    .size(10.0)
-                    .color(DIM),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let refresh = ui.add_enabled(
-                        state.pending_request_id.is_none(),
-                        egui::Button::new(
-                            egui::RichText::new(crate::i18n::tr("刷新").into_owned())
-                                .size(11.0)
-                                .color(MUTED),
-                        )
-                        .fill(PANEL_ALT)
-                        .stroke(egui::Stroke::new(1.0, BORDER)),
-                    );
-                    if refresh
-                        .on_hover_text(
-                            crate::i18n::tr("通过当前监控连接立即刷新网络详情").into_owned(),
-                        )
-                        .clicked()
-                    {
-                        if let Some(action) = state.request_refresh() {
-                            actions.push(action);
-                        }
-                    }
-                });
-            });
-        });
-}
-
-fn format_rate(bytes: u64) -> String {
-    const KIB: u64 = 1_024;
-    const MIB: u64 = 1_048_576;
-    const GIB: u64 = 1_073_741_824;
-
-    if bytes >= GIB {
-        format!("{:.1}G", bytes as f64 / GIB as f64)
-    } else if bytes >= MIB {
-        format!("{:.1}M", bytes as f64 / MIB as f64)
-    } else if bytes >= KIB {
-        format!("{:.1}K", bytes as f64 / KIB as f64)
-    } else {
-        format!("{bytes}B")
-    }
-}
-
-fn render_request_state(ui: &mut egui::Ui, state: &NetworkDetailState) {
-    match (
-        state.snapshot.as_ref(),
-        state.pending_request_id,
-        state.error.as_deref(),
-    ) {
-        (None, Some(_), _) => {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(
-                    egui::RichText::new(crate::i18n::tr("正在加载网络连接…").into_owned())
-                        .color(MUTED),
-                );
-            });
-        }
-        (None, None, Some(error)) => {
-            state_banner(
-                ui,
-                RED,
-                crate::i18n::tr(&format!("加载网络连接失败：{error}")).into_owned(),
-            );
-        }
-        (Some(_), Some(_), _) => {
-            state_banner(ui, CYAN, crate::i18n::tr("正在刷新网络连接…").into_owned());
-        }
-        (Some(_), None, Some(error)) => {
-            state_banner(
-                ui,
-                YELLOW,
-                crate::i18n::tr(&format!("⚠ 当前显示的是上次成功结果，刷新失败：{error}"))
-                    .into_owned(),
-            );
-        }
-        _ => {}
-    }
-}
-
-fn state_banner(ui: &mut egui::Ui, color: egui::Color32, text: String) {
-    egui::Frame::new()
-        .fill(color.gamma_multiply(0.12))
-        .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.45)))
-        .inner_margin(egui::Margin::symmetric(10, 5))
-        .show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(crate::i18n::tr(&text).into_owned())
-                    .size(10.0)
-                    .color(color),
-            );
-        });
-}
-
-fn render_table(ui: &mut egui::Ui, state: &mut NetworkDetailState) {
-    egui::ScrollArea::horizontal()
-        .id_salt("network_detail_table")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.set_min_width(850.0);
-            render_headers(ui, state);
-            let rows = state.visible_connections();
-            if state.snapshot.is_some() && rows.is_empty() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(32.0);
-                    let message = if crate::i18n::is_english() {
-                        state
-                            .selected_interface
-                            .as_deref()
-                            .map(|interface| format!("No active TCP connections on {interface}"))
-                            .unwrap_or_else(|| "No active TCP connections".to_string())
-                    } else {
-                        state
-                            .selected_interface
-                            .as_deref()
-                            .map(|interface| format!("{interface} 上没有活跃 TCP 连接"))
-                            .unwrap_or_else(|| "没有活跃 TCP 连接".to_string())
-                    };
-                    ui.label(egui::RichText::new(message).color(MUTED));
-                });
-                return;
-            }
-            egui::ScrollArea::vertical()
-                .id_salt("network_detail_rows")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    for connection in rows {
-                        render_row(ui, connection);
-                    }
-                });
-        });
-}
-
-fn render_headers(ui: &mut egui::Ui, state: &mut NetworkDetailState) {
-    egui::Frame::new()
-        .fill(PANEL_ALT)
-        .stroke(egui::Stroke::new(1.0, BORDER))
-        .inner_margin(egui::Margin::symmetric(4, 2))
-        .show(ui, |ui| {
-            ui.set_min_width(850.0);
-            ui.horizontal(|ui| {
-                sort_header(ui, state, "状态", NetworkSortKey::State, 70.0);
-                sort_header(ui, state, "本地地址", NetworkSortKey::LocalAddress, 230.0);
-                sort_header(ui, state, "远端地址", NetworkSortKey::RemoteAddress, 230.0);
-                sort_header(ui, state, "PID", NetworkSortKey::Pid, 70.0);
-                sort_header(ui, state, "进程", NetworkSortKey::Process, 190.0);
-            });
-        });
-}
-
-fn sort_header(
-    ui: &mut egui::Ui,
-    state: &mut NetworkDetailState,
-    label: &str,
-    key: NetworkSortKey,
-    width: f32,
-) {
-    let arrow = if state.sort_key == key {
-        match state.sort_direction {
-            SortDirection::Ascending => " ↑",
-            SortDirection::Descending => " ↓",
-        }
-    } else {
-        ""
-    };
-    if ui
-        .add_sized(
-            egui::vec2(width, 20.0),
-            egui::Button::new(
-                egui::RichText::new(format!("{}{arrow}", crate::i18n::tr(label)))
-                    .size(10.0)
-                    .color(if state.sort_key == key { CYAN } else { MUTED }),
-            )
-            .frame(false),
-        )
-        .clicked()
-    {
-        state.select_sort(key);
-    }
-}
-
-fn render_row(ui: &mut egui::Ui, connection: &NetConnection) {
-    let row_height = 22.0;
-    let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), row_height),
-        egui::Sense::hover(),
-    );
-    ui.painter().rect_filled(
-        rect,
-        0.0,
-        if response.hovered() {
-            PANEL_ALT
-        } else {
-            BACKGROUND
-        },
-    );
-    let state_color = match connection.state.as_str() {
-        "ESTAB" => GREEN,
-        "LISTEN" => CYAN,
-        _ => MUTED,
-    };
-    let columns = [
-        (70.0, connection.state.clone(), state_color),
-        (230.0, connection.local_address.clone(), TEXT),
-        (230.0, connection.remote_address.clone(), TEXT),
-        (
-            70.0,
-            connection
-                .pid
-                .map(|pid| pid.to_string())
-                .unwrap_or_else(|| "—".to_string()),
-            DIM,
-        ),
-        (
-            190.0,
-            if connection.process.is_empty() {
-                "—".to_string()
-            } else {
-                connection.process.clone()
-            },
-            if connection.process.is_empty() {
-                DIM
-            } else {
-                TEXT
-            },
-        ),
-    ];
-    let mut left = rect.left() + 4.0;
-    for (width, text, color) in columns {
-        let clip =
-            egui::Rect::from_min_size(egui::pos2(left, rect.top()), egui::vec2(width, row_height));
-        ui.painter().with_clip_rect(clip).text(
-            egui::pos2(left + 2.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            text,
-            egui::FontId::monospace(10.0),
-            color,
-        );
-        left += width + ui.spacing().item_spacing.x;
     }
 }
 

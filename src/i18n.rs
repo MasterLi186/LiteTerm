@@ -360,6 +360,16 @@ pub(crate) fn tr<'a>(chinese: &'a str) -> Cow<'a, str> {
         "进程" => "Processes",
         "系统日志" => "System log",
         "网络连接" => "Network connections",
+        "进程流量" => "Process traffic",
+        "每 2 秒自动刷新" => "Auto refresh every 2s",
+        "暂无进程流量" => "No process traffic",
+        "↑ 速率" => "↑ Rate",
+        "↓ 速率" => "↓ Rate",
+        "总速率" => "Total rate",
+        "当前平台暂不支持连接列表" => "Connection list is not supported on this platform",
+        "需要以管理员身份运行才能读取进程流量" => {
+            "Run as administrator to read process traffic"
+        }
         "暂停" => "Pause",
         "播放" => "Play",
         "完成" => "Done",
