@@ -325,6 +325,10 @@ impl TerminalState {
                 parser.advance(term, &data[start..boundary.end_offset]);
             }
             start = boundary.end_offset;
+            // 按字节流顺序取出本段输出里的 OSC 标题，保证标题与标记事件
+            // 的先后关系与终端实际输出一致（例如 PS1 开头的标题先于
+            // 末尾的 cwd 标记）。
+            self.collect_title_event(&mut events);
 
             match boundary.kind {
                 MarkerKind::Prompt => {
@@ -345,6 +349,9 @@ impl TerminalState {
                             path,
                         });
                     }
+                }
+                MarkerKind::WorkingDir(path) => {
+                    events.push(IntegrationEvent::WorkingDir(path));
                 }
                 MarkerKind::InputSnapshot { line, point } => {
                     let anchor = self.logical_cursor();

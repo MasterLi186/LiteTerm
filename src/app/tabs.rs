@@ -975,4 +975,81 @@ impl App {
         self.invalidate_completion_popup_snapshot();
         true
     }
+
+    /// Bash 集成在每次提示符前上报工作目录：让 SSH 标签名跟随远端当前目录，
+    /// 例如 `~/`、`~/16t`。只有该面板仍是活动面板时才更新，避免分屏里后台
+    /// 终端抢走标签名；非 SSH 标签（本地、串口等）保持原有命名。
+    pub(super) fn apply_terminal_cwd(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        session: &CompletionSessionKey,
+        cwd: &str,
+    ) -> bool {
+        /// 与标题一致的长度上限，避免超长路径撑坏标签栏。
+        const MAX_CWD_CHARS: usize = 80;
+        let Some(index) = self.tab_manager.find_by_id(tab_id) else {
+            return false;
+        };
+        let tab = &self.tab_manager.tabs[index];
+        if !matches!(tab.tab_type, TabType::Ssh { .. }) {
+            return false;
+        }
+        let current = tab
+            .pane(pane_id)
+            .is_some_and(|pane| pane.completion.session() == session);
+        if !current || tab.active_pane_id() != pane_id {
+            return false;
+        }
+        let cleaned: String = cwd.chars().filter(|ch| !ch.is_control()).collect();
+        let cleaned = cleaned.trim();
+        if cleaned.is_empty() {
+            return false;
+        }
+        let label = fit_cwd_label(cleaned, MAX_CWD_CHARS);
+        if label == tab.label {
+            return false;
+        }
+        self.tab_manager.tabs[index].label = label;
+        self.invalidate_completion_popup_snapshot();
+        true
+    }
+}
+
+/// 标签名最多保留末尾 3 级目录，更早的部分用省略号代替：
+/// `~/16t/code/aosp15/build/bazel` → `…/aosp15/build/bazel`。
+/// 避免长路径被标签宽度截断后只剩开头，看不到当前目录。
+fn fit_cwd_label(path: &str, max_chars: usize) -> String {
+    const KEEP_LEVELS: usize = 3;
+    let (prefix, rest) = if path == "~" || path == "~/" {
+        return "~/".to_owned();
+    } else if let Some(rest) = path.strip_prefix("~/") {
+        ("~/", rest)
+    } else if let Some(rest) = path.strip_prefix('/') {
+        ("/", rest)
+    } else {
+        return truncate_label_tail(path, max_chars);
+    };
+    let components: Vec<&str> = rest.split('/').filter(|part| !part.is_empty()).collect();
+    if components.is_empty() {
+        return prefix.to_owned();
+    }
+    let label = if components.len() <= KEEP_LEVELS {
+        format!("{prefix}{}", components.join("/"))
+    } else {
+        let tail = components[components.len() - KEEP_LEVELS..].join("/");
+        format!("…/{tail}")
+    };
+    truncate_label_tail(&label, max_chars)
+}
+
+/// 极端长的单级目录名兜底：保留末尾字符并加省略号。
+fn truncate_label_tail(path: &str, max_chars: usize) -> String {
+    let count = path.chars().count();
+    if count <= max_chars {
+        return path.to_owned();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let tail: String = path.chars().skip(count - keep).collect();
+    format!("…{tail}")
 }

@@ -69,6 +69,9 @@ const TAB_ITEM_SPACING: f32 = 2.0;
 const TAB_PLUS_WIDTH: f32 = 42.0;
 const TAB_WIDTH_MIN: f32 = 72.0;
 const TAB_WIDTH_MAX: f32 = 176.0;
+/// 标签名较长（例如 SSH 的 3 级 cwd）时允许的更大宽度上限；
+/// 只有内容确实需要且标签栏空间足够时才扩展。
+const TAB_WIDTH_MAX_EXPANDED: f32 = 320.0;
 
 /// Compute a tab width that fills the tab strip without encroaching on the
 /// fixed action area at the right side of the title bar.
@@ -89,6 +92,50 @@ fn responsive_tab_width(strip_width: f32, tab_count: usize) -> f32 {
     } else {
         fitting_width
     }
+}
+
+/// 标签宽度：默认沿用 `responsive_tab_width`；如果最长标签内容放不下，
+/// 在标签栏空间允许时扩展到内容所需宽度（上限 `TAB_WIDTH_MAX_EXPANDED`）。
+/// 这样短标签保持原宽度，长路径（如 SSH 的 3 级 cwd）才有机会完整显示。
+fn tab_width_for_labels(strip_width: f32, tab_count: usize, max_label_width: f32) -> f32 {
+    let base = responsive_tab_width(strip_width, tab_count);
+    if tab_count == 0 {
+        return base;
+    }
+    let count = tab_count as f32;
+    let gaps = count * TAB_ITEM_SPACING;
+    let fitting_width = (strip_width - TAB_PLUS_WIDTH - gaps).max(0.0) / count;
+    let needed = max_label_width + TAB_LABEL_LEFT + CLOSE_SIZE + TAB_EDGE_GAP + 4.0;
+    base.max(needed.min(TAB_WIDTH_MAX_EXPANDED).min(fitting_width))
+}
+
+/// 标签名放不下时从左侧省略，优先保留路径末尾（当前目录最重要）：
+/// `[……]aosp15/build/bazel`。能放下时保持原样。
+fn elide_tab_label_left(
+    painter: &egui::Painter,
+    label: &str,
+    font_id: egui::FontId,
+    color: egui::Color32,
+    max_width: f32,
+) -> String {
+    let full = painter.layout_no_wrap(label.to_owned(), font_id.clone(), color);
+    if full.size().x <= max_width {
+        return label.to_owned();
+    }
+    const ELLIPSIS: &str = "…";
+    let ellipsis_width = painter
+        .layout_no_wrap(ELLIPSIS.to_owned(), font_id, color)
+        .size()
+        .x;
+    let target = (max_width - ellipsis_width).max(0.0);
+    let cursor = full.cursor_from_pos(egui::vec2(
+        (full.size().x - target).max(0.0),
+        full.size().y * 0.5,
+    ));
+    let total = label.chars().count();
+    let start = cursor.ccursor.index.min(total);
+    let tail: String = label.chars().skip(start).collect();
+    format!("{ELLIPSIS}{tail}")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -527,7 +574,22 @@ pub fn render_tab_bar(
                 egui::Stroke::new(1.0, egui::Color32::from_rgb(0x30, 0x36, 0x3d)),
             );
 
-            let tab_width = responsive_tab_width(tabs_rect.width(), tab_manager.tabs.len());
+            let max_label_width = tab_manager
+                .tabs
+                .iter()
+                .map(|tab| {
+                    ui.painter()
+                        .layout_no_wrap(
+                            tab.label.clone(),
+                            egui::FontId::proportional(13.0),
+                            egui::Color32::PLACEHOLDER,
+                        )
+                        .size()
+                        .x
+                })
+                .fold(0.0_f32, f32::max);
+            let tab_width =
+                tab_width_for_labels(tabs_rect.width(), tab_manager.tabs.len(), max_label_width);
             let mut strip_right = tabs_rect.left();
             ui.scope_builder(
                 egui::UiBuilder::new()
@@ -627,11 +689,19 @@ pub fn render_tab_bar(
                                 tab_rect.bottom(),
                             ),
                         );
+                        let label_font = egui::FontId::proportional(13.0);
+                        let label_text = elide_tab_label_left(
+                            ui.painter(),
+                            &tab.label,
+                            label_font.clone(),
+                            text_color,
+                            (label_clip.right() - text_pos.x).max(0.0),
+                        );
                         ui.painter().with_clip_rect(label_clip).text(
                             text_pos,
                             egui::Align2::LEFT_CENTER,
-                            &tab.label,
-                            egui::FontId::proportional(13.0),
+                            &label_text,
+                            label_font,
                             text_color,
                         );
 

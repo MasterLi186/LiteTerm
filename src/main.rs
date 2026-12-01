@@ -204,6 +204,7 @@ impl std::fmt::Debug for UserEvent {
                 let kind = match event {
                     terminal::IntegrationEvent::HistoryPath { .. } => "HistoryPath",
                     terminal::IntegrationEvent::Title(_) => "Title",
+                    terminal::IntegrationEvent::WorkingDir(_) => "WorkingDir",
                 };
                 write!(f, "TerminalIntegration({}, {})", tab_id, kind)
             }

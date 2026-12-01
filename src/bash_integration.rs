@@ -11,6 +11,7 @@ use crate::smart_completion::CompletionSessionKey;
 
 pub const MAX_SNAPSHOT_INPUT_BYTES: usize = 8 * 1024;
 pub const MAX_OSC_FRAME: usize = 16 * 1024;
+const MAX_WORKING_DIR_BYTES: usize = 4 * 1024;
 static LOCAL_CANDIDATE_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn validate_candidate_text(candidate: &str) -> Result<(), String> {
@@ -183,10 +184,32 @@ if ! declare -p __liteterm_prompt_marker >/dev/null 2>&1; then
     readonly __liteterm_prompt_marker='\[\e]777;LiteTerm;{token};{generation};P\a\]'
 fi
 
+if ! declare -p __liteterm_cwd_marker >/dev/null 2>&1; then
+    readonly __liteterm_cwd_marker='\[\e]777;LiteTerm;{token};{generation};W;$(__liteterm_cwd_base64)\a\]'
+fi
+
+__liteterm_cwd_base64() {{
+    if command -v base64 >/dev/null 2>&1 && command -v tr >/dev/null 2>&1; then
+        local __liteterm_pwd=$PWD
+        if [[ -n ${{HOME-}} && $PWD == "$HOME" ]]; then
+            __liteterm_pwd='~/'
+        elif [[ -n ${{HOME-}} && $HOME != / && $PWD == "$HOME"/* ]]; then
+            __liteterm_pwd="~/${{PWD#"$HOME"/}}"
+        fi
+        printf '%s' "$__liteterm_pwd" | base64 | tr '+/' '-_' | tr -d '=\n'
+    fi
+}}
+
 __liteterm_ensure_prompt_marker() {{
     case "${{PS1-}}" in
         *"$__liteterm_prompt_marker") ;;
         *) PS1="${{PS1-}}${{__liteterm_prompt_marker}}" ;;
+    esac
+    # cwd 标记放在提示符末尾：在 PS1 自带的 OSC 标题之后上报，
+    # 让 SSH 标签名以当前目录为准。
+    case "${{PS1-}}" in
+        *"$__liteterm_cwd_marker") ;;
+        *) PS1="${{PS1-}}${{__liteterm_cwd_marker}}" ;;
     esac
 }}
 
@@ -433,7 +456,12 @@ fn write_new_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
 pub enum MarkerKind {
     Prompt,
     HistoryPath(String),
-    InputSnapshot { line: String, point: usize },
+    InputSnapshot {
+        line: String,
+        point: usize,
+    },
+    /// 每次提示符前上报的工作目录（已做 `~` 缩写），用于 SSH 标签命名。
+    WorkingDir(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -566,6 +594,24 @@ fn parse_marker(frame: &[u8], session: &CompletionSessionKey) -> Option<MarkerKi
                 return None;
             }
             Some(MarkerKind::HistoryPath(path.to_owned()))
+        }
+        [_, _, _, _, "W", payload] => {
+            let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(payload)
+                .ok()?;
+            if decoded.is_empty()
+                || decoded.len() > MAX_WORKING_DIR_BYTES
+                || base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&decoded) != *payload
+            {
+                return None;
+            }
+            let path = std::str::from_utf8(&decoded).ok()?;
+            if path.chars().any(char::is_control)
+                || !(path.starts_with('/') || path.starts_with('~'))
+            {
+                return None;
+            }
+            Some(MarkerKind::WorkingDir(path.to_owned()))
         }
         [_, _, _, _, "I", point, payload] => {
             let point = point.parse::<usize>().ok()?;

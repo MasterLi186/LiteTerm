@@ -250,6 +250,15 @@ impl App {
                         }
                     }
                 }
+                terminal::IntegrationEvent::WorkingDir(path) => {
+                    // 远端 bash 每次提示符前上报 cwd：SSH 标签名跟随当前目录，
+                    // session 校验沿用外层 event_session，旧会话不会覆盖新标签。
+                    if self.apply_terminal_cwd(&tab_id, &pane_id, &event_session, &path) {
+                        if let Some(window) = &self.window {
+                            window.request_redraw();
+                        }
+                    }
+                }
             },
             UserEvent::CompletionCandidateWritten {
                 tab_id,

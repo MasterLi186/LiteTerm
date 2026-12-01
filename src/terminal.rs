@@ -802,6 +802,9 @@ pub enum IntegrationEvent {
     },
     /// 终端设置的标题（OSC 0/2）。会话校验由上层 UserEvent 携带的 session 完成。
     Title(String),
+    /// Bash 集成在每次提示符前上报的工作目录（`~` 缩写后的路径），
+    /// 用于让 SSH 标签名跟随远端当前目录。
+    WorkingDir(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
