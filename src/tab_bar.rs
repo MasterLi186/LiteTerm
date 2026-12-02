@@ -1167,6 +1167,8 @@ mod tests {
                 auth: "key".into(),
                 key_path: String::new(),
                 password: String::new(),
+                x11_forward: false,
+                x11_trusted: false,
             }),
         }
     }
@@ -1190,6 +1192,8 @@ mod tests {
                     auth: "key".into(),
                     key_path: String::new(),
                     password: String::new(),
+                    x11_forward: false,
+                    x11_trusted: false,
                 },
             },
             &PaneStatus::Connected,

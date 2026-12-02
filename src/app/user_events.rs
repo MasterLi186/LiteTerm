@@ -329,6 +329,7 @@ impl App {
                             }
                         });
                         let (cols, rows) = self.grid_size_for_tab_pane(&tab_id, &pane_id);
+                        let x11_notice = handle.x11_notice.clone();
                         let applied = if let Some(terminal) = self
                             .tab_manager
                             .apply_ssh_pane(&tab_id, &pane_id, &session, handle, cols, rows)
@@ -345,6 +346,9 @@ impl App {
                         };
                         if applied {
                             self.reconcile_remote_monitors();
+                            if let Some(notice) = x11_notice {
+                                self.terminal_notice = Some(notice);
+                            }
                         }
                         if let (true, Some(params)) = (applied, sftp_params) {
                             let local_path = settings::file_browser_local_directory(
@@ -398,6 +402,8 @@ impl App {
                                         password: String::new(),
                                         group: String::new(),
                                         group_color: [0, 0, 0],
+                                        x11_forward: params.x11_forward,
+                                        x11_trusted: params.x11_trusted,
                                     });
                                     self.sidebar.password_error = e.clone();
                                     self.sidebar.password_input.clear();

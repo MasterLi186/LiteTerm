@@ -11,6 +11,8 @@ fn ssh_connection() -> sidebar::SshConnection {
         password: String::new(),
         group: String::new(),
         group_color: [0, 0, 0],
+        x11_forward: false,
+        x11_trusted: false,
     }
 }
 

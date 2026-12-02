@@ -352,6 +352,7 @@
             shutdown_tx,
             io_done_rx,
             bash_runtime: None,
+            x11_notice: None,
         };
 
         super::reject_stale_ssh_result(Ok(handle));
@@ -378,6 +379,7 @@
                 shutdown_tx,
                 io_done_rx,
                 bash_runtime: None,
+                x11_notice: None,
             }),
         };
 

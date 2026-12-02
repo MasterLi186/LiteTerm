@@ -354,6 +354,8 @@ impl App {
                                 password: params.password.clone(),
                                 group: String::new(),
                                 group_color: [0, 0, 0],
+                                x11_forward: params.x11_forward,
+                                x11_trusted: params.x11_trusted,
                             };
                             let new_tab_id = self.new_ssh_tab(&conn);
                             propagate_api_tab_credential_scope(

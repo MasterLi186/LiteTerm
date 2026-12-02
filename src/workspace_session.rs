@@ -31,6 +31,11 @@ pub enum PersistedTab {
         user: String,
         auth: String,
         key_path: String,
+        /// 恢复时优先使用书签中的开关；书签不存在时才回退到这里的快照。
+        #[serde(default)]
+        x11_forward: bool,
+        #[serde(default)]
+        x11_trusted: bool,
     },
     Serial {
         device: String,
@@ -63,6 +68,8 @@ impl WorkspaceSession {
                     user: params.user.clone(),
                     auth: params.auth.clone(),
                     key_path: params.key_path.clone(),
+                    x11_forward: params.x11_forward,
+                    x11_trusted: params.x11_trusted,
                 }),
                 TabType::Serial { spec } => Some(PersistedTab::Serial {
                     device: spec.device.clone(),
@@ -203,6 +210,8 @@ mod tests {
                     user: "root".into(),
                     auth: "password".into(),
                     key_path: String::new(),
+                    x11_forward: false,
+                    x11_trusted: false,
                 },
             ],
         };

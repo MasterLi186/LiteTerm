@@ -17,6 +17,8 @@ fn test_ssh_connection() -> SshConnection {
         password: String::new(),
         group: String::new(),
         group_color: [0, 0, 0],
+        x11_forward: false,
+        x11_trusted: false,
     }
 }
 
@@ -31,6 +33,8 @@ fn test_ssh_connection_for(host: &str, user: &str, port: u16) -> SshConnection {
         password: String::new(),
         group: String::new(),
         group_color: [0, 0, 0],
+        x11_forward: false,
+        x11_trusted: false,
     }
 }
 include!("tests/part_01.rs");

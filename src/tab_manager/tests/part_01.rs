@@ -128,6 +128,7 @@
                 shutdown_tx,
                 io_done_rx,
                 bash_runtime,
+                x11_notice: None,
             },
             shutdown_rx,
         )
@@ -204,6 +205,7 @@
             shutdown_tx,
             io_done_rx,
             bash_runtime: None,
+            x11_notice: None,
         };
         let terminal = manager
             .apply_ssh(&tab_id, &session, handle, 80, 24)

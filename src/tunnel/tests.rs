@@ -8,6 +8,8 @@ fn params() -> ConnectionParams {
         auth: "password".to_string(),
         key_path: "/secret/id".to_string(),
         password: "super-secret".to_string(),
+        x11_forward: false,
+        x11_trusted: false,
     }
 }
 

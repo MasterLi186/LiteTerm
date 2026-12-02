@@ -64,6 +64,8 @@ fn ssh_connection_debug_redacts_key_path_and_password() {
         password: "PASSWORD_SENTINEL".into(),
         group: "生产".into(),
         group_color: [1, 2, 3],
+        x11_forward: false,
+        x11_trusted: false,
     };
 
     let debug = format!("{connection:?}");
@@ -152,6 +154,8 @@ fn connection_group_name_uses_readable_secondary_text_color() {
         password: String::new(),
         group: group_name.into(),
         group_color: [0x58, 0xa6, 0xff],
+        x11_forward: false,
+        x11_trusted: false,
     }];
     sidebar.connections_visible = true;
 

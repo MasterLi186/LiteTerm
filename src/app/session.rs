@@ -24,6 +24,8 @@ impl App {
                     user,
                     auth,
                     key_path,
+                    x11_forward,
+                    x11_trusted,
                 } => {
                     let mut connection = sidebar::SshConnection {
                         label,
@@ -35,7 +37,18 @@ impl App {
                         password: String::new(),
                         group: String::new(),
                         group_color: [0, 0, 0],
+                        x11_forward,
+                        x11_trusted,
                     };
+                    // 书签是配置的唯一事实来源；找不到或存在歧义时沿用会话快照。
+                    if let Some((x11_forward, x11_trusted)) = self.sidebar.saved_x11_flags(
+                        &connection.host,
+                        connection.port,
+                        &connection.user,
+                    ) {
+                        connection.x11_forward = x11_forward;
+                        connection.x11_trusted = x11_trusted;
+                    }
                     if connection.auth == "keyring" || connection.auth == "password" {
                         let entry = crate::keyring::KeyringEntry::new(
                             &connection.user,

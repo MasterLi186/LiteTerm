@@ -2038,6 +2038,7 @@ dependencies = [
  "hostname",
  "image",
  "libc",
+ "libssh2-sys",
  "log",
  "openssl",
  "os_pipe",

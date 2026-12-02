@@ -28,6 +28,8 @@ fn connection(label: &str, host: &str, user: &str, password: &str) -> SshConnect
         password: password.into(),
         group: "default".into(),
         group_color: [0x58, 0xa6, 0xff],
+        x11_forward: false,
+        x11_trusted: false,
     }
 }
 

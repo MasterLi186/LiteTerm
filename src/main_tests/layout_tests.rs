@@ -24,6 +24,8 @@ fn remote_params(user: &str, host: &str, port: u16) -> super::ssh::ConnectionPar
         auth: "key".into(),
         key_path: "private-key-sentinel".into(),
         password: "password-sentinel".into(),
+        x11_forward: false,
+        x11_trusted: false,
     }
 }
 

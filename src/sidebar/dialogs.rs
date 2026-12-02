@@ -97,6 +97,60 @@ impl Sidebar {
                     );
                 }
 
+                // X11 转发仅 Linux 实现；其它平台显示为禁用，避免出现无效果的开关。
+                if cfg!(target_os = "linux") {
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut self.new_conn.x11_forward,
+                        crate::i18n::tr("X11 转发").into_owned(),
+                    );
+                    ui.add_enabled_ui(self.new_conn.x11_forward, |ui| {
+                        ui.checkbox(
+                            &mut self.new_conn.x11_trusted,
+                            crate::i18n::tr("信任此连接（等同 ssh -Y，仅用于可信服务器）")
+                                .into_owned(),
+                        );
+                    });
+                    ui.label(
+                        egui::RichText::new(
+                            crate::i18n::tr(
+                                "需要本机 X server 与 xauth；远端 sshd 需开启 X11Forwarding。",
+                            )
+                            .into_owned(),
+                        )
+                        .size(11.0)
+                        .color(egui::Color32::from_rgb(0x7d, 0x89, 0x97)),
+                    );
+                    if self.new_conn.x11_forward && self.new_conn.x11_trusted {
+                        ui.label(
+                            egui::RichText::new(
+                                crate::i18n::tr(
+                                    "受信任的 X11 转发允许远端程序读取本机其他 X 客户端数据并注入输入。",
+                                )
+                                .into_owned(),
+                            )
+                            .size(11.0)
+                            .color(egui::Color32::from_rgb(0xd2, 0x99, 0x22)),
+                        );
+                    }
+                } else {
+                    ui.add_space(4.0);
+                    ui.add_enabled(
+                        false,
+                        egui::Checkbox::new(
+                            &mut self.new_conn.x11_forward,
+                            crate::i18n::tr("X11 转发").into_owned(),
+                        ),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            crate::i18n::tr("当前平台暂不支持 X11 转发").into_owned(),
+                        )
+                        .size(11.0)
+                        .color(egui::Color32::from_rgb(0x7d, 0x89, 0x97)),
+                    );
+                }
+
                 ui.label(crate::i18n::tr("分组:").into_owned());
                 let store = ConnectionStore::load();
                 let groups: Vec<String> = store.groups.keys().cloned().collect();
@@ -175,6 +229,8 @@ impl Sidebar {
                         password: self.new_conn.password.clone(),
                         group: self.new_conn.group.clone(),
                         group_color: [0x58, 0xa6, 0xff],
+                        x11_forward: self.new_conn.x11_forward,
+                        x11_trusted: self.new_conn.x11_forward && self.new_conn.x11_trusted,
                     });
                 }
                 open = false;
@@ -231,6 +287,9 @@ impl Sidebar {
                 key_path: f.key_path.clone(),
                 charset: "UTF-8".to_string(),
                 proxy_jump: String::new(),
+                x11_forward: f.x11_forward,
+                // 未启用转发时忽略信任模式，避免无意义的持久化配置。
+                x11_trusted: f.x11_forward && f.x11_trusted,
             },
         );
         store.save()?;

@@ -280,6 +280,9 @@ impl App {
                         password: request.password.unwrap_or_default(),
                         group: String::new(),
                         group_color: [0, 0, 0],
+                        // HTTP API 暂不暴露 X11 转发，默认关闭。
+                        x11_forward: false,
+                        x11_trusted: false,
                     };
                     self.prepare_for_active_tab_change();
                     let tab_id = self.tab_manager.new_ssh_placeholder(&conn);

@@ -237,6 +237,7 @@ impl TerminalState {
             shutdown_tx,
             io_done_rx,
             bash_runtime,
+            x11_notice: _,
         } = handle;
         self.zmodem_input_gate = write_tx.protocol_active_gate();
         let protocol_writer =

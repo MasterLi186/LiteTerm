@@ -107,6 +107,8 @@ fn connection_params_preserve_all_auth_fields() {
         password: "passphrase".into(),
         group: "prod".into(),
         group_color: [1, 2, 3],
+        x11_forward: false,
+        x11_trusted: false,
     };
 
     let params = ConnectionParams::from(&source);
@@ -127,6 +129,8 @@ fn connection_params_debug_redacts_key_path_and_password() {
         auth: "key".into(),
         key_path: "KEY_PATH_SENTINEL".into(),
         password: "PASSWORD_SENTINEL".into(),
+        x11_forward: false,
+        x11_trusted: false,
     };
 
     let debug = format!("{params:?}");
@@ -271,6 +275,8 @@ fn real_ssh_bash_bootstrap_and_local_io_shutdown() {
         auth: std::env::var("LITETERM_TEST_SSH_AUTH").unwrap_or_else(|_| "key".into()),
         key_path: std::env::var("LITETERM_TEST_SSH_KEY").unwrap_or_default(),
         password: std::env::var("LITETERM_TEST_SSH_PASSWORD").unwrap_or_default(),
+        x11_forward: false,
+        x11_trusted: false,
     };
     let session = CompletionSessionKey::new_for_test(1, "abcdef12");
     let handle = connect(&params, 80, 24, Some(session)).unwrap();
@@ -629,6 +635,7 @@ fn ssh_handle_shutdown_and_wait_receives_io_completion() {
         shutdown_tx,
         io_done_rx,
         bash_runtime: None,
+        x11_notice: None,
     };
 
     handle
@@ -655,6 +662,7 @@ fn ssh_handle_shutdown_and_wait_succeeds_after_natural_io_exit() {
         shutdown_tx,
         io_done_rx,
         bash_runtime: None,
+        x11_notice: None,
     };
 
     handle

@@ -171,6 +171,8 @@ impl App {
                                 group: conn.group.clone(),
                                 new_group: String::new(),
                                 status: String::new(),
+                                x11_forward: conn.x11_forward,
+                                x11_trusted: conn.x11_trusted,
                             };
                         }
                         "delete" => {

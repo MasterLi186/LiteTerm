@@ -10,6 +10,14 @@ use crate::bash_integration::{
 };
 use crate::smart_completion::CompletionSessionKey;
 
+mod output_reader;
+mod shell_channel;
+#[cfg(target_os = "linux")]
+mod x11;
+
+use output_reader::SshOutputReader;
+use shell_channel::ShellChannel;
+
 const SSH_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const SSH_IO_TIMEOUT_MS: u32 = 10_000;
 const SSH_PENDING_WRITE_CAPACITY: usize = 32;
@@ -130,6 +138,10 @@ pub struct ConnectionParams {
     pub auth: String,
     pub key_path: String,
     pub password: String,
+    /// 是否为该连接启用 SSH X11 转发。
+    pub x11_forward: bool,
+    /// 是否使用信任模式（等同 ssh -Y）；仅在 `x11_forward` 为真时生效。
+    pub x11_trusted: bool,
 }
 
 impl std::fmt::Debug for ConnectionParams {
@@ -153,6 +165,8 @@ impl From<&crate::sidebar::SshConnection> for ConnectionParams {
             auth: conn.auth.clone(),
             key_path: conn.key_path.clone(),
             password: conn.password.clone(),
+            x11_forward: conn.x11_forward,
+            x11_trusted: conn.x11_forward && conn.x11_trusted,
         }
     }
 }
@@ -225,7 +239,13 @@ struct Ssh2Bootstrap<'session> {
     session: &'session ssh2::Session,
     cols: u16,
     rows: u16,
-    channel: Option<ssh2::Channel>,
+    channel: Option<ShellChannel>,
+    #[cfg(target_os = "linux")]
+    x11: Option<x11::Prepared>,
+    #[cfg(target_os = "linux")]
+    x11_forwarder: Option<x11::X11Forwarder>,
+    #[cfg(target_os = "linux")]
+    x11_error: Option<String>,
 }
 
 impl<'session> Ssh2Bootstrap<'session> {
@@ -235,10 +255,45 @@ impl<'session> Ssh2Bootstrap<'session> {
             cols,
             rows,
             channel: None,
+            #[cfg(target_os = "linux")]
+            x11: None,
+            #[cfg(target_os = "linux")]
+            x11_forwarder: None,
+            #[cfg(target_os = "linux")]
+            x11_error: None,
         }
     }
 
-    fn open_pty_channel(&self) -> Result<ssh2::Channel, String> {
+    #[cfg(target_os = "linux")]
+    fn set_x11(&mut self, prepared: Option<x11::Prepared>) {
+        self.x11 = prepared;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn take_x11_forwarder(&mut self) -> Option<x11::X11Forwarder> {
+        self.x11_forwarder.take()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn take_x11_error(&mut self) -> Option<String> {
+        self.x11_error.take()
+    }
+
+    fn open_pty_channel(&mut self) -> Result<ShellChannel, String> {
+        #[cfg(target_os = "linux")]
+        if let Some(prepared) = self.x11.take() {
+            match self.open_raw_channel(&prepared) {
+                Ok((channel, forwarder)) => {
+                    self.x11_forwarder = forwarder;
+                    return Ok(channel);
+                }
+                Err(error) => {
+                    log::warn!("[X11] raw 通道不可用，回退普通 SSH 通道: {error}");
+                    self.x11_error =
+                        Some(x11_disabled_notice(&format!("raw 通道不可用（{error}）")));
+                }
+            }
+        }
         let mut channel = self
             .session
             .channel_session()
@@ -250,8 +305,38 @@ impl<'session> Ssh2Bootstrap<'session> {
                 Some((self.cols as u32, self.rows as u32, 0, 0)),
             )
             .map_err(|error| format!("PTY 请求失败: {error}"))?;
-        Ok(channel)
+        Ok(ShellChannel::Ssh2(channel))
     }
+
+    #[cfg(target_os = "linux")]
+    fn open_raw_channel(
+        &mut self,
+        prepared: &x11::Prepared,
+    ) -> Result<(ShellChannel, Option<x11::X11Forwarder>), String> {
+        let session_ptr = session_raw_pointer(self.session);
+        let mut channel = x11::RawChannel::open(session_ptr, self.cols, self.rows)?;
+        let mut forwarder = x11::X11Forwarder::start(self.session, prepared.display.clone())?;
+        match channel.request_x11(prepared) {
+            Ok(()) => Ok((ShellChannel::Raw(channel), Some(forwarder))),
+            Err(error) => {
+                log::warn!("[X11] {error}；继续但不启用转发");
+                forwarder.shutdown();
+                self.x11_error = Some(x11_disabled_notice(&error));
+                Ok((ShellChannel::Raw(channel), None))
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn x11_disabled_notice(detail: &str) -> String {
+    format!("{}{detail}", crate::i18n::tr("X11 转发未启用："))
+}
+
+#[cfg(target_os = "linux")]
+fn session_raw_pointer(session: &ssh2::Session) -> *mut libssh2_sys::LIBSSH2_SESSION {
+    let mut guard = session.raw();
+    (&mut *guard) as *mut libssh2_sys::LIBSSH2_SESSION
 }
 
 impl ShellBootstrap for Ssh2Bootstrap<'_> {
@@ -342,9 +427,7 @@ impl ShellBootstrap for Ssh2Bootstrap<'_> {
             rc: runtime.rc_path.clone(),
             candidate: runtime.candidate_path.clone(),
         };
-        channel
-            .exec(&paths.launch_command(&runtime.bash_path))
-            .map_err(|error| format!("启动远端 Bash 集成失败: {error}"))?;
+        channel.exec(&paths.launch_command(&runtime.bash_path))?;
         self.channel = Some(channel);
         Ok(())
     }
@@ -358,9 +441,7 @@ impl ShellBootstrap for Ssh2Bootstrap<'_> {
 
     fn open_plain_shell(&mut self) -> Result<(), String> {
         let mut channel = self.open_pty_channel()?;
-        channel
-            .shell()
-            .map_err(|error| format!("Shell 请求失败: {error}"))?;
+        channel.shell()?;
         self.channel = Some(channel);
         Ok(())
     }
@@ -382,6 +463,9 @@ pub(crate) fn connect_authenticated(
         TcpStream::connect_timeout(&address, remaining)
     })?;
     configure_tcp_timeouts(&tcp, SSH_IO_TIMEOUT)?;
+    // 关闭 Nagle：交互 shell 与 X11 转发都是大量小的同步往返，Nagle 叠加
+    // 延迟 ACK 会让每个往返多出约 40ms（系统 ssh 默认同样开启 TCP_NODELAY）。
+    let _ = tcp.set_nodelay(true);
 
     log::info!("SSH TCP connected to {}:{}", params.host, params.port);
     let mut session = ssh2::Session::new().map_err(|e| format!("SSH session 创建失败: {e}"))?;
@@ -459,6 +543,8 @@ pub struct SshHandle {
     pub shutdown_tx: mpsc::Sender<()>,
     pub io_done_rx: mpsc::Receiver<()>,
     pub bash_runtime: Option<RemoteBashRuntime>,
+    /// 请求了 X11 转发但未能启用时的用户可见原因（成功/未请求为 None）。
+    pub x11_notice: Option<String>,
 }
 
 impl SshHandle {
@@ -477,41 +563,6 @@ impl SshHandle {
 
 fn shutdown_requested<T>(result: &Result<T, mpsc::TryRecvError>) -> bool {
     !matches!(result, Err(mpsc::TryRecvError::Empty))
-}
-
-struct SshOutputReader {
-    receiver: mpsc::Receiver<Vec<u8>>,
-    current: Vec<u8>,
-    offset: usize,
-}
-
-impl SshOutputReader {
-    fn new(receiver: mpsc::Receiver<Vec<u8>>) -> Self {
-        Self {
-            receiver,
-            current: Vec::new(),
-            offset: 0,
-        }
-    }
-}
-
-impl Read for SshOutputReader {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        if buffer.is_empty() {
-            return Ok(0);
-        }
-        while self.offset == self.current.len() {
-            self.current = match self.receiver.recv() {
-                Ok(bytes) => bytes,
-                Err(_) => return Ok(0),
-            };
-            self.offset = 0;
-        }
-        let take = buffer.len().min(self.current.len() - self.offset);
-        buffer[..take].copy_from_slice(&self.current[self.offset..self.offset + take]);
-        self.offset += take;
-        Ok(take)
-    }
 }
 
 struct PendingChannelWrite {
@@ -704,8 +755,42 @@ pub fn connect(
 ) -> Result<SshHandle, String> {
     let session = connect_authenticated(params, keepalive_interval_secs)?;
 
+    // X11 转发只在 Linux 实现；准备失败（缺少 xauth、DISPLAY 不可用等）
+    // 会记录日志并在连接成功后用一次性提示告知用户，连接继续以普通 shell 工作。
+    #[allow(unused_mut)]
+    let mut x11_notice: Option<String> = None;
+    #[cfg(target_os = "linux")]
+    let x11_prepared = if params.x11_forward {
+        let trusted = params.x11_trusted;
+        match x11::prepare(trusted) {
+            Ok(prepared) => {
+                log::info!(
+                    "[X11] 已准备{}（DISPLAY={}）",
+                    if trusted {
+                        "信任模式转发"
+                    } else {
+                        "不可信转发"
+                    },
+                    prepared.display.raw
+                );
+                Some(prepared)
+            }
+            Err(error) => {
+                log::warn!("[X11] 已跳过转发: {error}");
+                x11_notice = Some(x11_disabled_notice(&error));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    #[cfg(target_os = "linux")]
+    let mut x11_forwarder: Option<x11::X11Forwarder> = None;
     let (mut channel, bash_runtime) = {
         let mut bootstrap = Ssh2Bootstrap::new(&session, cols, rows);
+        #[cfg(target_os = "linux")]
+        bootstrap.set_x11(x11_prepared);
         let bash_runtime = match integration {
             Some(completion_session) => bootstrap_shell(&mut bootstrap, completion_session)?,
             None => {
@@ -717,6 +802,13 @@ pub fn connect(
             .channel
             .take()
             .ok_or_else(|| "SSH shell channel 未创建".to_string())?;
+        #[cfg(target_os = "linux")]
+        {
+            x11_forwarder = bootstrap.take_x11_forwarder();
+            if x11_notice.is_none() {
+                x11_notice = bootstrap.take_x11_error();
+            }
+        }
         (channel, bash_runtime)
     };
 
@@ -735,6 +827,8 @@ pub fn connect(
     // SSH I/O thread: reads channel → pipe, reads mpsc → channel
     std::thread::spawn(move || {
         session.set_blocking(false);
+        #[cfg(target_os = "linux")]
+        let mut x11_forwarder = x11_forwarder;
         // 首次保活在一个间隔之后发送；0 表示用户关闭了应用层保活。
         let mut next_keepalive = (keepalive_interval_secs > 0)
             .then(|| Instant::now() + Duration::from_secs(u64::from(keepalive_interval_secs)));
@@ -831,12 +925,18 @@ pub fn connect(
             }
 
             if let Ok((new_cols, new_rows)) = resize_rx.try_recv() {
-                if let Err(error) =
-                    channel.request_pty_size(new_cols as u32, new_rows as u32, None, None)
-                {
+                if let Err(error) = channel.request_pty_size(new_cols as u32, new_rows as u32) {
                     log::warn!("SSH resize failed: {error}");
                 }
             }
+
+            // X11 通道与 shell 共用这一条非阻塞事件循环；pump 内部有
+            // 每轮字节上限，不会饿死 shell 输入输出。
+            #[cfg(target_os = "linux")]
+            if let Some(forwarder) = x11_forwarder.as_mut() {
+                forwarder.pump();
+            }
+            channel.poll();
             // 周期性发送 keepalive：VPN/NAT 的空闲超时（通常 5~10 分钟）会把
             // 长时间没有数据的 SSH 连接踢掉，保活包能持续刷新链路状态。
             if let Some(deadline) = next_keepalive {
@@ -880,6 +980,11 @@ pub fn connect(
         if reason != "SSH I/O 已关闭" {
             log::error!("{reason}");
         }
+        // 先注销 X11 回调并关闭所有转发通道，再释放 shell 与会话。
+        #[cfg(target_os = "linux")]
+        if let Some(mut forwarder) = x11_forwarder.take() {
+            forwarder.shutdown();
+        }
         let _ = channel.close();
         drop(output_tx);
         drop(channel);
@@ -894,6 +999,7 @@ pub fn connect(
         shutdown_tx,
         io_done_rx,
         bash_runtime,
+        x11_notice,
     })
 }
 

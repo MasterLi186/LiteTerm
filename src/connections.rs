@@ -35,6 +35,12 @@ pub struct HostConfig {
     pub charset: String,
     #[serde(default)]
     pub proxy_jump: String,
+    /// 是否为该连接启用 SSH X11 转发（默认关闭）。
+    #[serde(default)]
+    pub x11_forward: bool,
+    /// 是否使用信任模式（等同 ssh -Y，仅用于可信服务器）。
+    #[serde(default)]
+    pub x11_trusted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

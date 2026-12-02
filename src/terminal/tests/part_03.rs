@@ -46,6 +46,7 @@
             shutdown_tx,
             io_done_rx,
             bash_runtime: Some(runtime.clone()),
+            x11_notice: None,
         };
         let mut terminal = TerminalState::new();
 
@@ -77,6 +78,7 @@
             shutdown_tx,
             io_done_rx,
             bash_runtime: None,
+            x11_notice: None,
         };
         let mut terminal = TerminalState::new();
         terminal.apply_ssh_handle(handle, 80, 24);
@@ -111,6 +113,7 @@
                 shutdown_tx,
                 io_done_rx,
                 bash_runtime: None,
+                x11_notice: None,
             },
             80,
             24,
@@ -150,6 +153,7 @@
                 shutdown_tx,
                 io_done_rx,
                 bash_runtime: None,
+                x11_notice: None,
             },
             80,
             24,
@@ -177,6 +181,7 @@
                 shutdown_tx,
                 io_done_rx,
                 bash_runtime: None,
+                x11_notice: None,
             },
             80,
             24,
@@ -213,6 +218,7 @@
                 shutdown_tx,
                 io_done_rx,
                 bash_runtime: Some(runtime),
+                x11_notice: None,
             },
             80,
             24,

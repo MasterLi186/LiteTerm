@@ -427,6 +427,8 @@ mod tests {
             password: "secret-password".to_string(),
             group: "default".to_string(),
             group_color: [1, 2, 3],
+            x11_forward: false,
+            x11_trusted: false,
         }
     }
 

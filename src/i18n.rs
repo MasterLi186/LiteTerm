@@ -490,6 +490,18 @@ pub(crate) fn tr<'a>(chinese: &'a str) -> Cow<'a, str> {
         "密钥路径:" => "Key path:",
         "选择 SSH 私钥文件" => "Choose an SSH private key",
         "密码:" => "Password:",
+        "X11 转发" => "X11 forwarding",
+        "信任此连接（等同 ssh -Y，仅用于可信服务器）" => {
+            "Trust this connection (ssh -Y; trusted servers only)"
+        }
+        "需要本机 X server 与 xauth；远端 sshd 需开启 X11Forwarding。" => {
+            "Requires a local X server and xauth; the remote sshd must enable X11Forwarding."
+        }
+        "受信任的 X11 转发允许远端程序读取本机其他 X 客户端数据并注入输入。" => {
+            "Trusted X11 forwarding lets remote programs read other local X clients' data and inject input."
+        }
+        "当前平台暂不支持 X11 转发" => "X11 forwarding is not supported on this platform yet",
+        "X11 转发未启用：" => "X11 forwarding unavailable: ",
         "分组:" => "Group:",
         "+ 新建分组" => "+ New group",
         "新分组名:" => "New group name:",

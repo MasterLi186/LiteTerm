@@ -848,6 +848,10 @@ pub struct SshConnection {
     pub password: String,
     pub group: String,
     pub group_color: [u8; 3],
+    /// 是否启用 SSH X11 转发。
+    pub x11_forward: bool,
+    /// 是否使用信任模式（等同 ssh -Y）。
+    pub x11_trusted: bool,
 }
 
 impl std::fmt::Debug for SshConnection {
@@ -913,6 +917,8 @@ pub struct NewConnForm {
     pub group: String,
     pub new_group: String,
     pub status: String,
+    pub x11_forward: bool,
+    pub x11_trusted: bool,
 }
 
 impl Default for NewConnForm {
@@ -928,6 +934,8 @@ impl Default for NewConnForm {
             group: "default".to_string(),
             new_group: String::new(),
             status: String::new(),
+            x11_forward: false,
+            x11_trusted: false,
         }
     }
 }
@@ -1065,6 +1073,8 @@ impl Sidebar {
                     group: group.label.clone(),
                     group_color: color,
                     password: String::new(),
+                    x11_forward: host.x11_forward,
+                    x11_trusted: host.x11_trusted,
                 });
             }
         }
@@ -1073,6 +1083,27 @@ impl Sidebar {
 
     pub fn reload(&mut self) {
         self.connections = Self::load_connections();
+    }
+
+    /// 按主机/端口/用户查找书签里的 X11 转发开关。
+    ///
+    /// 会话恢复只持久化了这三个字段；若同一主机存在多条书签则无法确定来源，
+    /// 此时返回 `None`，调用方按“未启用转发”处理。
+    pub(crate) fn saved_x11_flags(
+        &self,
+        host: &str,
+        port: u16,
+        user: &str,
+    ) -> Option<(bool, bool)> {
+        let mut matches = self
+            .connections
+            .iter()
+            .filter(|conn| conn.host == host && conn.port == port && conn.user == user);
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some((first.x11_forward, first.x11_trusted))
     }
 
     pub fn take_connect(&mut self) -> Option<SshConnection> {
