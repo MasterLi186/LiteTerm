@@ -530,6 +530,21 @@ impl App {
         self.write_active_terminal_input(input, true);
     }
 
+    /// 写入不参与补全、历史或滚动状态跟踪的原始终端字节
+    /// （例如 kitty keyboard protocol 的按键释放事件）。
+    pub(super) fn write_active_terminal_raw(&mut self, input: &str) {
+        let index = self.tab_manager.active_idx;
+        let Some(tab) = self.tab_manager.tabs.get_mut(index) else {
+            return;
+        };
+        if !tab.tab_type.is_terminal() || matches!(tab.tab_type, TabType::Recording { .. }) {
+            return;
+        }
+        let terminal = tab.terminal.clone();
+        let mut terminal = terminal.lock().unwrap();
+        terminal.write_input(input);
+    }
+
     fn write_active_terminal_input(&mut self, input: &str, is_paste: bool) {
         self.invalidate_completion_popup_snapshot();
         // 会话已结束：按键不再写入已关闭的传输通道；回车等价于重新打开/重连。

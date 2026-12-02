@@ -256,6 +256,14 @@ impl TerminalState {
             .is_some_and(|term| term.mode().contains(TermMode::APP_CURSOR))
     }
 
+    /// 当前终端模式位（含 kitty keyboard protocol 标志）。
+    pub fn keyboard_mode(&self) -> TermMode {
+        self.term
+            .as_ref()
+            .map(|term| *term.mode())
+            .unwrap_or_else(TermMode::empty)
+    }
+
     /// 本地 PTY 当前前台子程序名；停在空闲 shell 提示符时返回 `None`。
     ///
     /// 通过 `tcgetpgrp` 与 shell 所在进程组比较，再读取 `/proc/<pgid>/comm`。

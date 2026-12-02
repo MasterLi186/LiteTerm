@@ -81,6 +81,9 @@ impl TerminalState {
         self.rows = rows;
         let mut config = TermConfig::default();
         config.semantic_escape_chars = SEMANTIC_SELECTION_DELIMITERS.to_owned();
+        // 启用 kitty keyboard protocol：应用（Claude Code、neovim 等）可以
+        // 请求扩展键盘模式，按键编码由 key_encoding 按 CSI u 规范处理。
+        config.kitty_keyboard = true;
         let dims = TermDimensions {
             cols: cols as usize,
             rows: rows as usize,

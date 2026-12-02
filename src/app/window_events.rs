@@ -1,4 +1,5 @@
 use super::*;
+use alacritty_terminal::term::TermMode;
 
 impl App {
     /// 切换 macOS 原生全屏（独立 Space）。窗口无边框、没有系统绿色按钮，
@@ -915,7 +916,11 @@ impl App {
                 }
             }
 
-            WindowEvent::KeyboardInput { event, .. } => {
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } => {
                 // 关闭确认框打开时只处理 Esc/Enter，其余按键不进入终端。
                 // 放在路由判断之前，避免模态/IME 抢走键盘时按键失效。
                 if self.close_tab_confirmation.is_some() {
@@ -929,6 +934,23 @@ impl App {
                             self.do_render();
                         }
                         _ => {}
+                    }
+                    return;
+                }
+                // kitty report-event-types：释放事件按协议上报（不参与文本/补全）。
+                if event.state == ElementState::Released {
+                    if !is_synthetic {
+                        let egui_wants_keyboard = self.egui_ctx.wants_keyboard_input();
+                        if !self.show_terminal_menu
+                            && should_pass_keyboard_to_terminal(
+                                settings_panel_visible,
+                                has_blocking_dialog,
+                                egui_wants_keyboard,
+                                self.search_field_owns_focus,
+                            )
+                        {
+                            self.handle_terminal_key_release(&event);
+                        }
                     }
                     return;
                 }
@@ -994,6 +1016,17 @@ impl App {
                 let alt = self.modifiers.state().alt_key();
                 let egui_wants_keyboard = self.egui_ctx.wants_keyboard_input();
                 let search_owns = self.search_field_owns_focus;
+                // 当前终端应用请求的键盘协议（kitty keyboard protocol）。
+                let (keyboard_mode, application_cursor) = self
+                    .active_terminal()
+                    .and_then(|terminal| {
+                        terminal
+                            .lock()
+                            .ok()
+                            .map(|term| (term.keyboard_mode(), term.application_cursor_keys()))
+                    })
+                    .unwrap_or((TermMode::empty(), false));
+                let kitty_keyboard = keyboard_mode.intersects(TermMode::KITTY_KEYBOARD_PROTOCOL);
 
                 // macOS 标准全屏快捷键 Ctrl+Cmd+F；窗口级操作，不受对话框/输入框影响。
                 #[cfg(target_os = "macos")]
@@ -1176,12 +1209,14 @@ impl App {
 
                 // Modifier presses alter subsequent keys only. They must not cancel a mouse
                 // selection or yank a scrollback viewport back to the live prompt.
-                if is_modifier_only_key(&event.logical_key) {
+                // kitty report-all 模式下修饰键本身也要作为按键事件上报。
+                let kitty_all_keys = keyboard_mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC);
+                if is_modifier_only_key(&event.logical_key) && !kitty_all_keys {
                     return;
                 }
 
-                // Ctrl+letter → control character
-                if ctrl && !shift {
+                // Ctrl+letter → control character（kitty 模式下交给通用编码器）
+                if ctrl && !shift && !kitty_keyboard {
                     if let PhysicalKey::Code(code) = event.physical_key {
                         let ctrl_byte = match code {
                             KeyCode::KeyA => 0x01,
@@ -1228,72 +1263,36 @@ impl App {
                     }
                 }
 
-                if matches!(event.logical_key, Key::Named(NamedKey::Enter)) {
+                if matches!(event.logical_key, Key::Named(NamedKey::Enter))
+                    && (!kitty_keyboard || self.active_tab_can_restart())
+                {
                     self.prepare_for_terminal_user_input();
                     self.submit_active_bash_line();
                     self.do_render();
                     return;
                 }
 
-                // Special keys
-                // 方向/编辑键带修饰键时按 xterm 约定附带参数（Ctrl+左/右 = 按单词移动）。
-                let key_modifier = xterm_modifier_parameter(shift, alt, ctrl);
-                let application_cursor = self
-                    .active_terminal()
-                    .and_then(|terminal| {
-                        terminal
-                            .lock()
-                            .ok()
-                            .map(|term| term.application_cursor_keys())
-                    })
-                    .unwrap_or(false);
-                let esc = match event.logical_key {
-                    Key::Named(NamedKey::Backspace) => {
-                        Some(terminal_backspace_sequence(alt).to_string())
-                    }
-                    key if is_tab_key(&key) => Some("\t".to_string()),
-                    Key::Named(NamedKey::Escape) => Some("\x1b".to_string()),
-                    Key::Named(NamedKey::ArrowUp) => {
-                        Some(cursor_key_sequence('A', key_modifier, application_cursor))
-                    }
-                    Key::Named(NamedKey::ArrowDown) => {
-                        Some(cursor_key_sequence('B', key_modifier, application_cursor))
-                    }
-                    Key::Named(NamedKey::ArrowRight) => {
-                        Some(cursor_key_sequence('C', key_modifier, application_cursor))
-                    }
-                    Key::Named(NamedKey::ArrowLeft) => {
-                        Some(cursor_key_sequence('D', key_modifier, application_cursor))
-                    }
-                    // Home/End 同样受 DECCKM 影响（应用模式为 `ESC O H/F`）。
-                    Key::Named(NamedKey::Home) => {
-                        Some(cursor_key_sequence('H', key_modifier, application_cursor))
-                    }
-                    Key::Named(NamedKey::End) => {
-                        Some(cursor_key_sequence('F', key_modifier, application_cursor))
-                    }
-                    Key::Named(NamedKey::PageUp) => Some(tilde_key_sequence(5, key_modifier)),
-                    Key::Named(NamedKey::PageDown) => Some(tilde_key_sequence(6, key_modifier)),
-                    Key::Named(NamedKey::Delete) => Some(tilde_key_sequence(3, key_modifier)),
-                    Key::Named(NamedKey::Insert) => Some(tilde_key_sequence(2, key_modifier)),
-                    Key::Named(NamedKey::F1) => Some(ss3_function_key_sequence('P', key_modifier)),
-                    Key::Named(NamedKey::F2) => Some(ss3_function_key_sequence('Q', key_modifier)),
-                    Key::Named(NamedKey::F3) => Some(ss3_function_key_sequence('R', key_modifier)),
-                    Key::Named(NamedKey::F4) => Some(ss3_function_key_sequence('S', key_modifier)),
-                    Key::Named(NamedKey::F5) => Some("\x1b[15~".to_string()),
-                    Key::Named(NamedKey::F6) => Some("\x1b[17~".to_string()),
-                    Key::Named(NamedKey::F7) => Some("\x1b[18~".to_string()),
-                    Key::Named(NamedKey::F8) => Some("\x1b[19~".to_string()),
-                    Key::Named(NamedKey::F9) => Some("\x1b[20~".to_string()),
-                    Key::Named(NamedKey::F10) => Some("\x1b[21~".to_string()),
-                    Key::Named(NamedKey::F11) => Some("\x1b[23~".to_string()),
-                    Key::Named(NamedKey::F12) => Some("\x1b[24~".to_string()),
-                    _ => None,
+                // 传统 xterm 规则 + kitty keyboard protocol 统一由编码器处理：
+                // Alt→ESC 前缀、Shift+Tab→CSI Z、命名键 modifier 参数，以及
+                // 应用请求扩展模式后的 CSI u（Shift+Enter、Ctrl+Shift+字母等）。
+                let key_kind = if event.repeat {
+                    key_encoding::KeyEventKind::Repeat
+                } else {
+                    key_encoding::KeyEventKind::Press
                 };
+                let encoded = key_encoding::encode_key(
+                    &event.logical_key,
+                    event.physical_key,
+                    event.text.as_deref(),
+                    self.modifiers.state(),
+                    keyboard_mode,
+                    application_cursor,
+                    key_kind,
+                );
 
-                if let Some(seq) = esc {
+                if let Some(encoded) = encoded {
                     self.prepare_for_terminal_user_input();
-                    self.write_active_user_input(&seq);
+                    self.write_active_user_input(&encoded.sequence);
                 } else if let Some(text) = &event.text {
                     // Filter only raw text through IME echo/preedit suppression.
                     // Named control / shortcut sequences above are unchanged.
@@ -1314,6 +1313,40 @@ impl App {
                 self.check_ssh_connect();
             }
             _ => {}
+        }
+    }
+
+    /// kitty report-event-types 的释放事件：只上报 escape 编码的键，
+    /// 不参与补全、历史或滚动状态更新。
+    fn handle_terminal_key_release(&mut self, event: &winit::event::KeyEvent) {
+        if self.active_tab_can_restart() {
+            return;
+        }
+        let Some(tab) = self.tab_manager.active() else {
+            return;
+        };
+        if !tab.tab_type.is_terminal() || matches!(tab.tab_type, TabType::Recording { .. }) {
+            return;
+        }
+        let terminal = tab.terminal.clone();
+        let (mode, application_cursor) = match terminal.lock() {
+            Ok(term) => (term.keyboard_mode(), term.application_cursor_keys()),
+            Err(_) => return,
+        };
+        if !mode.contains(TermMode::REPORT_EVENT_TYPES) {
+            return;
+        }
+        let encoded = key_encoding::encode_key(
+            &event.logical_key,
+            event.physical_key,
+            event.text.as_deref(),
+            self.modifiers.state(),
+            mode,
+            application_cursor,
+            key_encoding::KeyEventKind::Release,
+        );
+        if let Some(encoded) = encoded.filter(|encoded| encoded.escape_encoded) {
+            self.write_active_terminal_raw(&encoded.sequence);
         }
     }
 }

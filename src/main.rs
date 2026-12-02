@@ -34,6 +34,7 @@ mod file_browser;
 mod font_support;
 mod i18n;
 mod ime;
+mod key_encoding;
 mod keyring;
 mod monitor;
 mod network_detail;
