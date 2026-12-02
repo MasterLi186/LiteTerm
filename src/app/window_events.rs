@@ -1040,6 +1040,33 @@ impl App {
                     return;
                 }
 
+                // Alt+Shift + ←/→：切换标签页。刻意避开 Ctrl+Shift/Alt+方向键
+                // 的分屏焦点切换，也不占用 shell/TUI 的 Alt+←/→ 按词移动。
+                if alt
+                    && shift
+                    && !ctrl
+                    && !self.modifiers.state().super_key()
+                    && !has_dialog
+                    && !egui_wants_keyboard
+                    && !search_owns
+                {
+                    match &event.logical_key {
+                        Key::Named(NamedKey::ArrowLeft) => {
+                            self.show_terminal_menu = false;
+                            self.prev_tab();
+                            self.do_render();
+                            return;
+                        }
+                        Key::Named(NamedKey::ArrowRight) => {
+                            self.show_terminal_menu = false;
+                            self.next_tab();
+                            self.do_render();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+
                 // Ctrl+Shift + X/O/E：最大化、水平分屏、垂直分屏（Terminator 默认键）。
                 if ctrl && shift && !alt && !has_dialog && !egui_wants_keyboard && !search_owns {
                     match event.physical_key {

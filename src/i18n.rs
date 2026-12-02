@@ -439,6 +439,18 @@ pub(crate) fn tr<'a>(chinese: &'a str) -> Cow<'a, str> {
         "点击右侧按钮后直接按下新的组合键；Esc 取消录入。" => "Click the button, then press a key combination. Press Esc to cancel.",
         "等待按键…" => "Waiting for keys…",
         "重新录入" => "Record again",
+        "固定快捷键" => "Fixed shortcuts",
+        "以下快捷键固定，不可在设置中修改。" => {
+            "These shortcuts are fixed and cannot be changed here."
+        }
+        "最大化/还原面板" => "Maximize / restore pane",
+        "切换分屏焦点" => "Focus split pane",
+        "按方向切换标签页" => "Switch tabs by direction",
+        "直达标签页" => "Jump to tab",
+        "调整终端字号" => "Adjust terminal font size",
+        "Ctrl+滚轮" => "Ctrl+Wheel",
+        "全屏" => "Fullscreen",
+        "终端右键菜单加速键" => "Terminal context menu keys",
         "连接默认值" => "Connection defaults",
         "仅影响保存后新建立的 SSH 会话。" => "Applies only to new SSH sessions created after saving.",
         "建立 TCP/SSH 会话的最长等待时间" => "Maximum wait time for a TCP/SSH connection",

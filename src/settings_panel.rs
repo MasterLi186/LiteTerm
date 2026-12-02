@@ -9,6 +9,8 @@ mod ui;
 
 pub(crate) const MIN_FONT_SIZE: f32 = 8.0;
 pub(crate) const MAX_FONT_SIZE: f32 = 48.0;
+pub(crate) const MIN_FILE_BROWSER_HEIGHT: u32 = 120;
+pub(crate) const MAX_FILE_BROWSER_HEIGHT: u32 = 600;
 const MIN_SCROLLBACK_LINES: u32 = 100;
 const MAX_SCROLLBACK_LINES: u32 = 1_000_000;
 
@@ -86,8 +88,11 @@ impl SettingsDraft {
                 "侧边栏宽度必须在 {MIN_SIDEBAR_WIDTH} 到 {MAX_SIDEBAR_WIDTH} 之间"
             ));
         }
-        if !(120..=600).contains(&self.file_browser_height) {
-            return Err("文件管理器高度必须在 120 到 600 之间".into());
+        if !(MIN_FILE_BROWSER_HEIGHT..=MAX_FILE_BROWSER_HEIGHT).contains(&self.file_browser_height)
+        {
+            return Err(format!(
+                "文件管理器高度必须在 {MIN_FILE_BROWSER_HEIGHT} 到 {MAX_FILE_BROWSER_HEIGHT} 之间"
+            ));
         }
         resolve_existing_download_directory(&self.default_download_dir)
             .map_err(|error| format!("默认下载目录无效：{error}"))?;

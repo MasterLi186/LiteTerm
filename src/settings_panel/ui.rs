@@ -12,9 +12,15 @@ const MUTED: egui::Color32 = egui::Color32::from_rgb(0x7d, 0x89, 0x97);
 const DIM: egui::Color32 = egui::Color32::from_rgb(0x53, 0x5e, 0x6b);
 const CYAN: egui::Color32 = egui::Color32::from_rgb(0x40, 0xcb, 0xd9);
 const CYAN_HOVER: egui::Color32 = egui::Color32::from_rgb(0x57, 0xdc, 0xe9);
+/// 滑块轨道：默认视觉里轨道与输入框同色，在深色卡片上几乎不可见。
+const SLIDER_TRACK: egui::Color32 = egui::Color32::from_rgb(0x2c, 0x3a, 0x47);
+/// 滑块已填充段（左半段）的青色半透明层。
+const SLIDER_FILL: egui::Color32 = egui::Color32::from_rgba_premultiplied(0x18, 0x4d, 0x52, 0x60);
 const GREEN: egui::Color32 = egui::Color32::from_rgb(0x40, 0xd9, 0x87);
 const RED: egui::Color32 = egui::Color32::from_rgb(0xf0, 0x6a, 0x6a);
 const NAV_WIDTH: f32 = 220.0;
+/// 外观页滑块与 ± 按钮共用的步长（px）。
+const LAYOUT_STEP: u32 = 10;
 
 const SECTIONS: &[(SettingsSection, &str, &str)] = &[
     (SettingsSection::Terminal, "终端", "字体、配色与行为"),
@@ -88,6 +94,31 @@ fn apply_page_style(ui: &mut egui::Ui) {
     visuals.selection.bg_fill = egui::Color32::from_rgba_unmultiplied(0x40, 0xcb, 0xd9, 70);
     visuals.selection.stroke = egui::Stroke::new(1.0, CYAN);
     ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+}
+
+/// 设置页滑块。
+///
+/// egui 默认用 `widgets.inactive.bg_fill`（本页为输入框底色）绘制轨道，
+/// 在深色卡片上几乎看不见，只剩一个圆形手柄。这里只在滑块自身的作用域内
+/// 加亮轨道、开启已填充段，并把手柄描边/着色，避免影响输入框等其它控件。
+fn settings_slider(ui: &mut egui::Ui, slider: egui::Slider<'_>) -> egui::Response {
+    ui.scope(|ui| {
+        let style = ui.style_mut();
+        style.visuals.slider_trailing_fill = true;
+        style.visuals.selection.bg_fill = SLIDER_FILL;
+        let widgets = &mut style.visuals.widgets;
+        widgets.inactive.bg_fill = SLIDER_TRACK;
+        widgets.inactive.bg_stroke = egui::Stroke::NONE;
+        widgets.inactive.fg_stroke = egui::Stroke::new(2.0, TEXT);
+        widgets.hovered.bg_fill = CYAN;
+        widgets.hovered.bg_stroke = egui::Stroke::NONE;
+        widgets.hovered.fg_stroke = egui::Stroke::NONE;
+        widgets.active.bg_fill = CYAN_HOVER;
+        widgets.active.bg_stroke = egui::Stroke::NONE;
+        widgets.active.fg_stroke = egui::Stroke::NONE;
+        ui.add(slider)
+    })
+    .inner
 }
 
 fn render_navigation(ui: &mut egui::Ui, panel: &mut SettingsPanel) {
@@ -384,7 +415,8 @@ fn render_terminal(ui: &mut egui::Ui, panel: &mut SettingsPanel) {
                     if small_button(ui, "−", panel.draft.font_size > MIN_FONT_SIZE).clicked() {
                         panel.draft.font_size = step_font_size(panel.draft.font_size, -1.0);
                     }
-                    ui.add(
+                    settings_slider(
+                        ui,
                         egui::Slider::new(
                             &mut panel.draft.font_size,
                             MIN_FONT_SIZE..=MAX_FONT_SIZE,
@@ -483,13 +515,34 @@ fn render_appearance(ui: &mut egui::Ui, panel: &mut SettingsPanel) {
                 format!("可调范围 {MIN_SIDEBAR_WIDTH}–{MAX_SIDEBAR_WIDTH} px")
             };
             value_row(ui, "侧边栏宽度", &width_description, |ui| {
-                ui.add(
+                // value_row 右侧是 RTL 布局：按“+、数值、滑块、−”的顺序添加，
+                // 视觉上从左到右即“− 滑块 数值 +”，与终端页字号行保持一致。
+                if small_button(ui, "+", panel.draft.sidebar_width < MAX_SIDEBAR_WIDTH).clicked() {
+                    panel.draft.sidebar_width =
+                        (panel.draft.sidebar_width + LAYOUT_STEP).min(MAX_SIDEBAR_WIDTH);
+                }
+                ui.label(
+                    egui::RichText::new(format!("{} px", panel.draft.sidebar_width))
+                        .size(13.0)
+                        .color(TEXT),
+                );
+                settings_slider(
+                    ui,
                     egui::Slider::new(
                         &mut panel.draft.sidebar_width,
                         MIN_SIDEBAR_WIDTH..=MAX_SIDEBAR_WIDTH,
                     )
-                    .suffix(" px"),
+                    .step_by(LAYOUT_STEP as f64)
+                    .show_value(false),
                 );
+                if small_button(ui, "−", panel.draft.sidebar_width > MIN_SIDEBAR_WIDTH).clicked()
+                {
+                    panel.draft.sidebar_width = panel
+                        .draft
+                        .sidebar_width
+                        .saturating_sub(LAYOUT_STEP)
+                        .max(MIN_SIDEBAR_WIDTH);
+                }
             });
             divider(ui);
             toggle_row(
@@ -504,10 +557,45 @@ fn render_appearance(ui: &mut egui::Ui, panel: &mut SettingsPanel) {
                 "文件管理器高度",
                 "展开后的默认高度",
                 |ui| {
-                    ui.add(
-                        egui::Slider::new(&mut panel.draft.file_browser_height, 120..=600)
-                            .suffix(" px"),
+                    // 同样是 RTL 内容区，添加顺序与视觉顺序相反。
+                    if small_button(
+                        ui,
+                        "+",
+                        panel.draft.file_browser_height < MAX_FILE_BROWSER_HEIGHT,
+                    )
+                    .clicked()
+                    {
+                        panel.draft.file_browser_height = (panel.draft.file_browser_height
+                            + LAYOUT_STEP)
+                            .min(MAX_FILE_BROWSER_HEIGHT);
+                    }
+                    ui.label(
+                        egui::RichText::new(format!("{} px", panel.draft.file_browser_height))
+                            .size(13.0)
+                            .color(TEXT),
                     );
+                    settings_slider(
+                        ui,
+                        egui::Slider::new(
+                            &mut panel.draft.file_browser_height,
+                            MIN_FILE_BROWSER_HEIGHT..=MAX_FILE_BROWSER_HEIGHT,
+                        )
+                        .step_by(LAYOUT_STEP as f64)
+                        .show_value(false),
+                    );
+                    if small_button(
+                        ui,
+                        "−",
+                        panel.draft.file_browser_height > MIN_FILE_BROWSER_HEIGHT,
+                    )
+                    .clicked()
+                    {
+                        panel.draft.file_browser_height = panel
+                            .draft
+                            .file_browser_height
+                            .saturating_sub(LAYOUT_STEP)
+                            .max(MIN_FILE_BROWSER_HEIGHT);
+                    }
                 },
             );
         },
@@ -558,6 +646,53 @@ fn render_shortcuts(ui: &mut egui::Ui, panel: &mut SettingsPanel) {
             }
         },
     );
+
+    ui.add_space(14.0);
+    card(
+        ui,
+        "固定快捷键",
+        "以下快捷键固定，不可在设置中修改。",
+        |ui| {
+            fixed_shortcut_row(ui, "水平分屏", "Ctrl+Shift+O");
+            divider(ui);
+            fixed_shortcut_row(ui, "垂直分屏", "Ctrl+Shift+E");
+            divider(ui);
+            fixed_shortcut_row(ui, "最大化/还原面板", "Ctrl+Shift+X");
+            divider(ui);
+            fixed_shortcut_row(ui, "切换分屏焦点", "Ctrl+Shift+↑↓←→ / Ctrl+Alt+↑↓←→");
+            divider(ui);
+            fixed_shortcut_row(ui, "按方向切换标签页", "Alt+Shift+←/→");
+            divider(ui);
+            fixed_shortcut_row(ui, "直达标签页", "Ctrl+1…9");
+            divider(ui);
+            fixed_shortcut_row(ui, "调整终端字号", "Ctrl+滚轮");
+            divider(ui);
+            #[cfg(target_os = "macos")]
+            {
+                fixed_shortcut_row(ui, "全屏", "Ctrl+Cmd+F");
+                divider(ui);
+            }
+            fixed_shortcut_row(ui, "终端右键菜单加速键", "H / V / X / C");
+        },
+    );
+}
+
+/// 只读快捷键行：左侧标题，右侧固定组合键。
+fn fixed_shortcut_row(ui: &mut egui::Ui, title: &str, keys: &str) {
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(crate::i18n::tr(title).into_owned())
+                .size(14.0)
+                .color(TEXT),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                egui::RichText::new(crate::i18n::tr(keys).into_owned())
+                    .size(12.5)
+                    .color(MUTED),
+            );
+        });
+    });
 }
 
 fn render_ssh(ui: &mut egui::Ui, panel: &mut SettingsPanel) {
