@@ -51,6 +51,20 @@ impl ApplicationHandler<UserEvent> for App {
             let anim_wake = now + Duration::from_millis(16);
             next_wake = Some(next_wake.map_or(anim_wake, |current| current.min(anim_wake)));
         }
+        if let Some(pending) = self.pending_terminal_redraw {
+            if now >= pending.quiet_until || now >= pending.hard_due {
+                self.pending_terminal_redraw = None;
+                // 连续输出时下一块数据会立刻重新挂起；必须让到期后的这一帧
+                // 真正按最新状态重建，否则终端 pane 会被无限冻结。
+                self.force_terminal_render = true;
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            } else {
+                let wake = pending.quiet_until.min(pending.hard_due);
+                next_wake = Some(next_wake.map_or(wake, |current| current.min(wake)));
+            }
+        }
         if x11_ime_reattach::needs_attention() {
             // 输入法尚未接上：短间隔醒来重试，避免按键被 XIM 吞掉后没人触发恢复。
             // 取较早的 deadline，不能把动画/滚动的下一次唤醒推迟到 300ms 之后。

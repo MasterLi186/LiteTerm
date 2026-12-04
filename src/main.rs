@@ -206,6 +206,7 @@ impl std::fmt::Debug for UserEvent {
                     terminal::IntegrationEvent::HistoryPath { .. } => "HistoryPath",
                     terminal::IntegrationEvent::Title(_) => "Title",
                     terminal::IntegrationEvent::WorkingDir(_) => "WorkingDir",
+                    terminal::IntegrationEvent::ClipboardStore(_) => "ClipboardStore",
                 };
                 write!(f, "TerminalIntegration({}, {})", tab_id, kind)
             }

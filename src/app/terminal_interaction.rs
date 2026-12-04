@@ -145,7 +145,10 @@ impl App {
     ) {
         self.invalidate_completion_popup_snapshot();
         let c = if pressed { 'M' } else { 'm' };
-        let seq = format!("\x1b[<{};{};{}{}", btn, col + 1, row + 1, c);
+        // pixel_to_cell 的可视行号已把首行画在视口第 1 行（第 0 行留作字形上伸
+        // 余量），与 SGR 鼠标的 1 基行号一致；再 +1 会让 TUI（Claude 等）选到
+        // 下一行。顶部上伸余量落在可视行 0，SGR 没有第 0 行，夹到 1。
+        let seq = format!("\x1b[<{};{};{}{}", btn, col + 1, row.max(1), c);
         if let Some(tab) = self.tab_manager.tabs.get_mut(self.tab_manager.active_idx) {
             if !tab.tab_type.is_terminal() {
                 return;

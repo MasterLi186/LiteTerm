@@ -65,6 +65,11 @@ pub(super) struct App {
     adb_history_writer: adb_history::AdbHistoryWriter,
     cursor_visible: bool,
     last_render_time: Instant,
+    /// 终端输出合并出帧：静默窗口内到达的多个读块只呈现一次。
+    pending_terminal_redraw: Option<PendingTerminalRedraw>,
+    /// 静默窗口/硬截止到期后，强制下一帧按最新终端状态重建（避免连续输出时
+    /// 新读块立即重新挂起，导致终端 pane 一直被冻结）。
+    force_terminal_render: bool,
     cursor_timer: Instant,
     startup_time: Instant,
     proxy: EventLoopProxy<UserEvent>,
@@ -145,6 +150,20 @@ pub(super) struct App {
     /// Custom title-bar close button requests a normal event-loop shutdown.
     exit_requested: bool,
 }
+
+/// 终端输出合并出帧的挂起状态。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PendingTerminalRedraw {
+    /// 自首次挂起后允许的最晚出帧时间（持续输出时兜底）。
+    hard_due: Instant,
+    /// 最近一次终端数据到达后的静默窗口截止时间。
+    quiet_until: Instant,
+}
+
+/// 终端数据到达后的静默窗口；窗口内到达的后续读块并入同一帧。
+const TERMINAL_REDRAW_QUIET: Duration = Duration::from_millis(20);
+/// 持续输出时允许的最长合并时间，保证画面不会因静默窗口无限延后。
+const TERMINAL_REDRAW_MAX_DELAY: Duration = Duration::from_millis(32);
 
 impl App {
     pub(super) fn new(proxy: EventLoopProxy<UserEvent>) -> Self {
@@ -236,6 +255,8 @@ impl App {
             cursor_visible: true,
             cursor_timer: Instant::now(),
             last_render_time: Instant::now(),
+            pending_terminal_redraw: None,
+            force_terminal_render: false,
             startup_time: Instant::now(),
             proxy,
             modifiers: Modifiers::default(),

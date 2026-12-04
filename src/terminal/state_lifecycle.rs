@@ -18,6 +18,7 @@ impl TerminalState {
             serial_join: None,
             terminal_reply_sink: None,
             title_sink: Arc::new(Mutex::new(None)),
+            clipboard_sink: Arc::new(Mutex::new(None)),
             cols: 80,
             rows: 24,
             scroll_offset: 0,
@@ -94,12 +95,17 @@ impl TerminalState {
             .title_sink
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .clipboard_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.term = Some(Term::new(
             config,
             &dims,
             Listener {
                 terminal_reply_sink: Arc::clone(&terminal_reply_sink),
                 title_sink: Arc::clone(&self.title_sink),
+                clipboard_sink: Arc::clone(&self.clipboard_sink),
             },
         ));
         self.terminal_reply_sink = Some(terminal_reply_sink);

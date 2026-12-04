@@ -17,6 +17,16 @@ struct CachedPaneDrawSlot {
     instance_capacity: wgpu::BufferAddress,
     instance_count: u32,
     content_signature: Option<PaneContentSignature>,
+    /// 实例缓冲对应的几何/字体纪元；冻结复用时必须一致，否则按新布局重建。
+    layout_key: Option<PaneLayoutKey>,
+}
+
+/// 与终端内容无关、但会改变实例坐标/字形的渲染纪元。
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct PaneLayoutKey {
+    pane: [u32; 8],
+    cell: [u32; 2],
+    style_revision: u64,
 }
 
 enum PreparedPaneResources {
@@ -459,6 +469,9 @@ impl Renderer {
 
     /// Render a single terminal grid into the current frame's encoder.
     ///
+    /// 该兼容入口固定 `freeze = false`，不参与终端输出合并；生产主渲染路径
+    /// （`App::do_render`）按 `pending_terminal_redraw` 决定是否冻结。
+    ///
     /// `search_highlights`: when `None`, search highlighting is skipped (legacy path).
     /// Selection strictly overrides search backgrounds.
     pub fn render_to_pass(
@@ -485,6 +498,7 @@ impl Renderer {
             cursor_visible,
             selection,
             search_highlights,
+            false,
         );
         self.render_prepared_panes(gpu, view, encoder);
     }
@@ -497,6 +511,8 @@ impl Renderer {
     }
 
     /// Compatibility wrapper for callers that render a single pane.
+    ///
+    /// 同样固定 `freeze = false`；终端输出合并只在生产主渲染路径启用。
     pub fn render_pane_to_pass(
         &mut self,
         gpu: &GpuState,
@@ -517,6 +533,7 @@ impl Renderer {
             cursor_visible,
             selection,
             search_highlights,
+            false,
         );
         self.render_prepared_panes(gpu, view, encoder);
     }
@@ -536,6 +553,7 @@ impl Renderer {
         cursor_visible: bool,
         selection: Option<SelectionRange>,
         search_highlights: Option<SearchHighlights<'_>>,
+        freeze: bool,
     ) {
         let pane = match clamp_pane_render_rect(pane, gpu.width, gpu.height) {
             Some(pane) => pane,
@@ -561,6 +579,51 @@ impl Renderer {
             pane_origin: [pane.pane_x, pane.pane_y],
             _padding: [0.0; 2],
         };
+        let layout_key = PaneLayoutKey {
+            pane: [
+                pane.pane_x.to_bits(),
+                pane.pane_y.to_bits(),
+                pane.pane_width.to_bits(),
+                pane.pane_height.to_bits(),
+                pane.scissor_x,
+                pane.scissor_y,
+                pane.scissor_width,
+                pane.scissor_height,
+            ],
+            cell: [
+                self.atlas.cell_width.to_bits(),
+                self.atlas.cell_height.to_bits(),
+            ],
+            style_revision: self.style_revision,
+        };
+        if freeze {
+            // 终端输出合并窗口内复用上一帧完整的 pane 内容，避免把
+            // “清行 + 分段重写”的中间态画到屏幕上；窗口结束后再按最新
+            // 内容与签名重建实例。
+            if let Some(slot_index) = slot_index {
+                if let Some(slot) = self.cached_pane_slots.get(slot_index) {
+                    let same_pane = slot
+                        .content_signature
+                        .as_ref()
+                        .is_some_and(|cached| cached.pane_key.as_str() == pane_key);
+                    if same_pane && slot.layout_key == Some(layout_key) {
+                        gpu.queue.write_buffer(
+                            &slot.uniform_buffer,
+                            0,
+                            bytemuck::bytes_of(&uniforms),
+                        );
+                        if slot.instance_count > 0 {
+                            self.prepared_pane_draws.push(PreparedPaneDraw {
+                                rect: pane,
+                                instance_count: slot.instance_count,
+                                resources: PreparedPaneResources::Cached(slot_index),
+                            });
+                        }
+                        return;
+                    }
+                }
+            }
+        }
         if let Some(slot_index) = slot_index {
             if let Some(slot) = self.cached_pane_slots.get(slot_index) {
                 if slot.content_signature.as_ref() == Some(&signature) {
@@ -876,6 +939,7 @@ impl Renderer {
                     instance_capacity,
                     instance_count: 0,
                     content_signature: None,
+                    layout_key: None,
                 });
             }
 
@@ -899,6 +963,7 @@ impl Renderer {
             }
             slot.instance_count = instances.len() as u32;
             slot.content_signature = Some(signature);
+            slot.layout_key = Some(layout_key);
             PreparedPaneResources::Cached(slot_index)
         } else {
             let instance_buffer =

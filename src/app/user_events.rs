@@ -10,18 +10,31 @@ impl App {
             }
             UserEvent::Redraw => {
                 let now = Instant::now();
-                if prepare_completion_redraw(
+                let schedule = prepare_completion_redraw(
                     &mut self.completion_popup_snapshot,
                     &mut self.completion_popup_epoch,
                     self.last_render_time,
                     now,
-                ) == CompletionRedrawSchedule::RequestRedraw
-                {
+                );
+                // 终端输出按读块到达，分块之间可能是同一行的“清行 + 重写”。
+                // 在静默窗口内合并成一次呈现：hard_due 只在挂起期间锚定一次，
+                // 后续读块只顺延 quiet_until，避免连续输出把出帧无限推迟。
+                let quiet_until = now + TERMINAL_REDRAW_QUIET;
+                let hard_due = self
+                    .pending_terminal_redraw
+                    .map_or(now + TERMINAL_REDRAW_MAX_DELAY, |pending| pending.hard_due);
+                self.pending_terminal_redraw = Some(PendingTerminalRedraw {
+                    hard_due,
+                    quiet_until,
+                });
+                if schedule == CompletionRedrawSchedule::RequestRedraw {
                     if let Some(window) = &self.window {
                         window.request_redraw();
                     }
                     return;
                 }
+                // RenderNow 会走到函数末尾的 do_render；静默窗口内的终端 pane
+                // 在渲染器里复用上一帧完整内容，不会呈现分块中间态。
             }
             UserEvent::Monitor(event) => {
                 let _ = apply_monitor_event_and_update_sidebar(
@@ -256,6 +269,22 @@ impl App {
                     if self.apply_terminal_cwd(&tab_id, &pane_id, &event_session, &path) {
                         if let Some(window) = &self.window {
                             window.request_redraw();
+                        }
+                    }
+                }
+                terminal::IntegrationEvent::ClipboardStore(text) => {
+                    // OSC 52：Claude 等 TUI 通过它把选区写入本机剪贴板。
+                    // 只接受仍属于当前 pane 会话的请求，旧会话/已关闭面板不会改剪贴板。
+                    let current = self.tab_manager.find_by_id(&tab_id).is_some_and(|index| {
+                        self.tab_manager.tabs[index]
+                            .pane(&pane_id)
+                            .is_some_and(|pane| pane.completion.session() == &event_session)
+                    });
+                    if current {
+                        if let Some(clipboard) = &mut self.clipboard {
+                            if let Err(error) = clipboard.set_text(&text) {
+                                log::warn!("OSC 52 写入系统剪贴板失败: {error}");
+                            }
                         }
                     }
                 }

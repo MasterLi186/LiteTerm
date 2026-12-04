@@ -388,7 +388,7 @@ impl TerminalState {
         events
     }
 
-    /// 取出 Listener 在本批输出里记录的最新 OSC 标题，转成集成事件。
+    /// 取出 Listener 在本批输出里记录的 OSC 标题/剪贴板请求，转成集成事件。
     fn collect_title_event(&self, events: &mut Vec<IntegrationEvent>) {
         let title = self
             .title_sink
@@ -397,6 +397,14 @@ impl TerminalState {
             .take();
         if let Some(title) = title {
             events.push(IntegrationEvent::Title(title));
+        }
+        let clipboard = self
+            .clipboard_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(text) = clipboard {
+            events.push(IntegrationEvent::ClipboardStore(text));
         }
     }
 

@@ -1018,6 +1018,20 @@ impl App {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        // 终端输出合并窗口内冻结 pane 内容：复用上一帧完整实例，等待静默窗口
+        // 结束后再按最新状态重建，避免把读块之间的中间态呈现出来。连续输出
+        // 到达硬截止时强制本帧按最新状态重建，并结束当前合并窗口，防止
+        // 每一块新数据都立刻重新挂起而把终端 pane 无限冻结。
+        let now = Instant::now();
+        let hard_due_reached = self
+            .pending_terminal_redraw
+            .is_some_and(|pending| now >= pending.hard_due);
+        let force_terminal_render = self.force_terminal_render || hard_due_reached;
+        let freeze_terminal = self.pending_terminal_redraw.is_some() && !force_terminal_render;
+        if force_terminal_render {
+            self.pending_terminal_redraw = None;
+        }
+        self.force_terminal_render = false;
         if let Some(renderer) = &mut self.renderer {
             renderer.begin_pane_frame();
             for (_pane_id, rect, terminal, search_hl_owned, is_active) in pane_render_items {
@@ -1044,6 +1058,7 @@ impl App {
                         self.cursor_visible && is_active,
                         selection,
                         search_hl,
+                        freeze_terminal,
                     );
                 } // Release the terminal mutex before encoding the shared GPU pass.
             }

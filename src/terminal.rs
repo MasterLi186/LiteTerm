@@ -10,7 +10,7 @@ use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionRange, SelectionType};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::Config as TermConfig;
-use alacritty_terminal::term::{Term, TermMode};
+use alacritty_terminal::term::{ClipboardType, Term, TermMode};
 use alacritty_terminal::vte::ansi::StdSyncHandler;
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 
@@ -181,7 +181,12 @@ pub struct Listener {
     terminal_reply_sink: Arc<Mutex<TerminalReplySink>>,
     /// 终端通过 OSC 0/2 设置的标题（窗口/标签标题），由读线程取出后送到 UI。
     title_sink: Arc<Mutex<Option<String>>>,
+    /// 终端通过 OSC 52 要求写入的系统剪贴板文本（Claude 等 TUI 用它复制）。
+    clipboard_sink: Arc<Mutex<Option<String>>>,
 }
+
+/// OSC 52 单次写入剪贴板的防御性上限；超出后丢弃，避免远端进程灌爆内存。
+const MAX_OSC52_CLIPBOARD_BYTES: usize = 1024 * 1024;
 
 const MAX_PENDING_TERMINAL_REPLIES: usize = 32;
 const MAX_PENDING_TERMINAL_REPLY_BYTES: usize = 4 * 1024;
@@ -376,6 +381,28 @@ impl EventListener for Listener {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 *slot = Some(title);
+            }
+            Event::ClipboardStore(clipboard, text) => {
+                // OSC 52：Claude 等 TUI 用它把选区写入本机剪贴板。
+                // 只映射系统剪贴板；X11 primary selection 不在这里处理，
+                // 避免远端进程顺带覆盖中键粘贴内容。
+                if matches!(clipboard, ClipboardType::Clipboard) {
+                    if text.len() <= MAX_OSC52_CLIPBOARD_BYTES {
+                        let mut slot = self
+                            .clipboard_sink
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        *slot = Some(text);
+                    } else {
+                        log::warn!("OSC 52 剪贴板文本过大（{} 字节），已忽略", text.len());
+                    }
+                } else {
+                    log::debug!("忽略 OSC 52 非系统剪贴板写入（{clipboard:?}）");
+                }
+            }
+            Event::ClipboardLoad(clipboard, _) => {
+                // 隐私考虑：不允许远端程序通过 OSC 52 读取本机剪贴板。
+                log::debug!("忽略 OSC 52 剪贴板读取请求（{clipboard:?}）");
             }
             _ => {}
         }
@@ -805,6 +832,8 @@ pub enum IntegrationEvent {
     /// Bash 集成在每次提示符前上报的工作目录（`~` 缩写后的路径），
     /// 用于让 SSH 标签名跟随远端当前目录。
     WorkingDir(String),
+    /// 终端通过 OSC 52 要求写入本机系统剪贴板（Claude 等 TUI 的复制）。
+    ClipboardStore(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -861,6 +890,8 @@ pub struct TerminalState {
     terminal_reply_sink: Option<Arc<Mutex<TerminalReplySink>>>,
     /// Listener 写入的最新终端标题（OSC 0/2），由输出处理流程取出转成 IntegrationEvent。
     title_sink: Arc<Mutex<Option<String>>>,
+    /// 终端通过 OSC 52 要求写入的系统剪贴板文本。
+    clipboard_sink: Arc<Mutex<Option<String>>>,
     cols: u16,
     rows: u16,
     pub scroll_offset: i32,
