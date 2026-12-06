@@ -137,6 +137,7 @@ impl TabManager {
                 shell_path: shell.to_string(),
             },
             layout: TerminalLayout::new(pane),
+            label_detail: None,
             remote_monitor_leased: false,
         };
         self.tabs.push(tab);
@@ -190,6 +191,7 @@ impl TabManager {
                 shell_path: shell.to_string(),
             },
             layout: TerminalLayout::new(pane),
+            label_detail: None,
             remote_monitor_leased: false,
         };
         self.tabs.push(tab);
@@ -211,6 +213,7 @@ impl TabManager {
                 params: crate::ssh::ConnectionParams::from(conn),
             },
             layout: TerminalLayout::new(pane),
+            label_detail: None,
             remote_monitor_leased: false,
         };
         self.tabs.push(tab);
@@ -249,6 +252,7 @@ impl TabManager {
             label: label.clone(),
             tab_type: TabType::Process { label, key, params },
             layout: TerminalLayout::new(TerminalPane::empty(id.clone())),
+            label_detail: None,
             remote_monitor_leased,
         };
         self.tabs.push(tab);
@@ -281,6 +285,7 @@ impl TabManager {
                 initial_iface,
             },
             layout: TerminalLayout::new(TerminalPane::empty(id.clone())),
+            label_detail: None,
             remote_monitor_leased,
         });
         self.active_idx = self.tabs.len() - 1;
@@ -305,6 +310,7 @@ impl TabManager {
             label: "设置".into(),
             tab_type: TabType::Settings,
             layout: TerminalLayout::new(TerminalPane::empty(id.clone())),
+            label_detail: None,
             remote_monitor_leased: false,
         });
         self.active_idx = self.tabs.len() - 1;
@@ -322,6 +328,7 @@ impl TabManager {
             label: format!("{tab_label} (打开中...)"),
             tab_type: TabType::Serial { spec: spec.clone() },
             layout: TerminalLayout::new(pane),
+            label_detail: None,
             remote_monitor_leased: false,
         });
         self.active_idx = self.tabs.len() - 1;
@@ -354,6 +361,7 @@ impl TabManager {
             label,
             tab_type: TabType::Recording { path },
             layout: TerminalLayout::new(pane),
+            label_detail: None,
             remote_monitor_leased: false,
         });
         self.active_idx = self.tabs.len() - 1;
@@ -723,6 +731,8 @@ impl TabManager {
             Arc::new(Mutex::new(TerminalState::new())),
         );
         tab.read_thread_started = false;
+        // 旧会话的目录/标题已失效，重连后由新提示符重新上报。
+        tab.label_detail = None;
         tab.label = format!("{} (连接中...)", tab.label.trim_end_matches(" (连接中...)"));
         Some(SshReconnectPlan {
             tab_id: tab.id.clone(),

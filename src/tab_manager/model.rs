@@ -359,6 +359,9 @@ impl TerminalLayout {
 pub struct Tab {
     pub id: String,
     pub label: String,
+    /// SSH 标签名后的动态部分（远端当前目录或终端标题，取最新上报的一个），
+    /// 标签栏显示为「标签名 · 后缀」，连接名因此始终可见。
+    pub label_detail: Option<String>,
     pub tab_type: TabType,
     pub layout: TerminalLayout,
     pub remote_monitor_leased: bool,
