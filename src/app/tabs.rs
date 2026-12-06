@@ -968,16 +968,27 @@ impl App {
             .take(MAX_TITLE_CHARS)
             .collect();
         let cleaned = cleaned.trim();
-        if cleaned.is_empty() || cleaned == tab.label.as_str() {
+        if cleaned.is_empty() {
             return false;
         }
-        self.tab_manager.tabs[index].label = cleaned.to_string();
+        // SSH 标签保留连接名，标题只替换名称后面的动态部分（与 cwd 按到达顺序互相覆盖）。
+        if matches!(tab.tab_type, TabType::Ssh { .. }) {
+            if tab.label_detail.as_deref() == Some(cleaned) {
+                return false;
+            }
+            self.tab_manager.tabs[index].label_detail = Some(cleaned.to_string());
+        } else {
+            if cleaned == tab.label.as_str() {
+                return false;
+            }
+            self.tab_manager.tabs[index].label = cleaned.to_string();
+        }
         self.invalidate_completion_popup_snapshot();
         true
     }
 
-    /// Bash 集成在每次提示符前上报工作目录：让 SSH 标签名跟随远端当前目录，
-    /// 例如 `~/`、`~/16t`。只有该面板仍是活动面板时才更新，避免分屏里后台
+    /// Bash 集成在每次提示符前上报工作目录：SSH 标签在连接名后跟随远端当前目录，
+    /// 例如 `生产机 · ~/16t`。只有该面板仍是活动面板时才更新，避免分屏里后台
     /// 终端抢走标签名；非 SSH 标签（本地、串口等）保持原有命名。
     pub(super) fn apply_terminal_cwd(
         &mut self,
@@ -1006,11 +1017,11 @@ impl App {
         if cleaned.is_empty() {
             return false;
         }
-        let label = fit_cwd_label(cleaned, MAX_CWD_CHARS);
-        if label == tab.label {
+        let detail = fit_cwd_label(cleaned, MAX_CWD_CHARS);
+        if tab.label_detail.as_deref() == Some(detail.as_str()) {
             return false;
         }
-        self.tab_manager.tabs[index].label = label;
+        self.tab_manager.tabs[index].label_detail = Some(detail);
         self.invalidate_completion_popup_snapshot();
         true
     }

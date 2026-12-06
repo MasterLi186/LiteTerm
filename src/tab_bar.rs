@@ -1,4 +1,4 @@
-use crate::tab_manager::{PaneStatus, TabManager, TabPlacement, TabType, MAX_TAB_LABEL_CHARS};
+use crate::tab_manager::{PaneStatus, Tab, TabManager, TabPlacement, TabType, MAX_TAB_LABEL_CHARS};
 use egui;
 
 /// 标签右侧关闭按钮的宽度。
@@ -107,6 +107,75 @@ fn tab_width_for_labels(strip_width: f32, tab_count: usize, max_label_width: f32
     let fitting_width = (strip_width - TAB_PLUS_WIDTH - gaps).max(0.0) / count;
     let needed = max_label_width + TAB_LABEL_LEFT + CLOSE_SIZE + TAB_EDGE_GAP + 4.0;
     base.max(needed.min(TAB_WIDTH_MAX_EXPANDED).min(fitting_width))
+}
+
+const TAB_LABEL_ELLIPSIS: &str = "…";
+/// SSH 标签名与动态后缀（当前目录/终端标题）之间的分隔符。
+const TAB_LABEL_DETAIL_SEPARATOR: &str = " · ";
+
+/// 标签栏上显示的完整文本：有动态后缀时为「标签名 · 后缀」。
+fn tab_display_label(tab: &Tab) -> String {
+    match &tab.label_detail {
+        Some(detail) => format!("{}{TAB_LABEL_DETAIL_SEPARATOR}{detail}", tab.label),
+        None => tab.label.clone(),
+    }
+}
+
+/// 带后缀的标签放不下时先省略后缀（仍从左侧省略，保留目录末尾），标签名
+/// 保持完整，多个 SSH 标签才分得清；连接名本身都放不下时只显示连接名，
+/// 从右侧省略。没有后缀时沿用 `elide_tab_label_left`。
+fn elide_tab_label_with_detail(
+    painter: &egui::Painter,
+    label: &str,
+    detail: Option<&str>,
+    font_id: egui::FontId,
+    color: egui::Color32,
+    max_width: f32,
+) -> String {
+    let Some(detail) = detail else {
+        return elide_tab_label_left(painter, label, font_id, color, max_width);
+    };
+    let text_width = |text: &str| {
+        painter
+            .layout_no_wrap(text.to_owned(), font_id.clone(), color)
+            .size()
+            .x
+    };
+    let prefix = format!("{label}{TAB_LABEL_DETAIL_SEPARATOR}");
+    let full = format!("{prefix}{detail}");
+    if text_width(&full) <= max_width {
+        return full;
+    }
+    let detail_width = max_width - text_width(&prefix);
+    // 后缀只剩一个省略号时没有信息量，不如把空间都留给连接名。
+    if detail_width >= text_width(TAB_LABEL_ELLIPSIS) * 3.0 {
+        let detail = elide_tab_label_left(painter, detail, font_id.clone(), color, detail_width);
+        return format!("{prefix}{detail}");
+    }
+    elide_tab_label_right(painter, label, font_id, color, max_width)
+}
+
+/// 标签名放不下时从右侧省略，保留开头：`RTX40…`。
+fn elide_tab_label_right(
+    painter: &egui::Painter,
+    label: &str,
+    font_id: egui::FontId,
+    color: egui::Color32,
+    max_width: f32,
+) -> String {
+    let full = painter.layout_no_wrap(label.to_owned(), font_id.clone(), color);
+    if full.size().x <= max_width {
+        return label.to_owned();
+    }
+    let ellipsis_width = painter
+        .layout_no_wrap(TAB_LABEL_ELLIPSIS.to_owned(), font_id, color)
+        .size()
+        .x;
+    let target = (max_width - ellipsis_width).max(0.0);
+    let cursor = full.cursor_from_pos(egui::vec2(target, full.size().y * 0.5));
+    let end = cursor.ccursor.index.min(label.chars().count());
+    let head: String = label.chars().take(end).collect();
+    format!("{head}{TAB_LABEL_ELLIPSIS}")
 }
 
 /// 标签名放不下时从左侧省略，优先保留路径末尾（当前目录最重要）：
@@ -580,7 +649,7 @@ pub fn render_tab_bar(
                 .map(|tab| {
                     ui.painter()
                         .layout_no_wrap(
-                            tab.label.clone(),
+                            tab_display_label(tab),
                             egui::FontId::proportional(13.0),
                             egui::Color32::PLACEHOLDER,
                         )
@@ -690,9 +759,10 @@ pub fn render_tab_bar(
                             ),
                         );
                         let label_font = egui::FontId::proportional(13.0);
-                        let label_text = elide_tab_label_left(
+                        let label_text = elide_tab_label_with_detail(
                             ui.painter(),
                             &tab.label,
+                            tab.label_detail.as_deref(),
                             label_font.clone(),
                             text_color,
                             (label_clip.right() - text_pos.x).max(0.0),
