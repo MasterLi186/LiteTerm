@@ -438,4 +438,288 @@ impl TerminalState {
         };
         sink.lock().unwrap().take_pending()
     }
+
+    /// 从当前 `alacritty_terminal::Term` 网格导出精准屏幕快照（含真实尺寸、颜色样式与光标状态）。
+    pub fn api_snapshot(&self, history_lines: usize) -> Option<liteterm_native_api::PaneSnapshot> {
+        use alacritty_terminal::vte::ansi::{Color, NamedColor};
+        use std::fmt::Write as _;
+
+        let term = self.term.as_ref()?;
+        let grid = term.grid();
+        let cols = grid.columns();
+        let rows = grid.screen_lines();
+        if cols == 0 || rows == 0 {
+            return None;
+        }
+
+        let mode = *term.mode();
+        let alt_screen = mode.contains(TermMode::ALT_SCREEN);
+        let cursor_visible = mode.contains(TermMode::SHOW_CURSOR);
+        let app_cursor = mode.contains(TermMode::APP_CURSOR);
+        let bracketed_paste = mode.contains(TermMode::BRACKETED_PASTE);
+        let cursor_point = grid.cursor.point;
+        let cursor_row = cursor_point.line.0.clamp(0, rows.saturating_sub(1) as i32) as u16;
+        let cursor_col = cursor_point.column.0.min(cols.saturating_sub(1)) as u16;
+
+        let history_take = if alt_screen {
+            0
+        } else {
+            grid.history_size().min(history_lines)
+        };
+        let first_line = -(history_take as i32);
+        let last_line = rows.saturating_sub(1) as i32;
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct CellStyle {
+            fg: Color,
+            bg: Color,
+            attrs: u8,
+        }
+
+        const ATTR_BOLD: u8 = 1 << 0;
+        const ATTR_DIM: u8 = 1 << 1;
+        const ATTR_ITALIC: u8 = 1 << 2;
+        const ATTR_UNDERLINE: u8 = 1 << 3;
+        const ATTR_INVERSE: u8 = 1 << 4;
+        const ATTR_HIDDEN: u8 = 1 << 5;
+        const ATTR_STRIKEOUT: u8 = 1 << 6;
+
+        fn extract_attrs(flags: Flags) -> u8 {
+            let mut attrs = 0;
+            if flags.contains(Flags::BOLD) {
+                attrs |= ATTR_BOLD;
+            }
+            if flags.contains(Flags::DIM) {
+                attrs |= ATTR_DIM;
+            }
+            if flags.contains(Flags::ITALIC) {
+                attrs |= ATTR_ITALIC;
+            }
+            if flags.intersects(
+                Flags::UNDERLINE
+                    | Flags::DOUBLE_UNDERLINE
+                    | Flags::UNDERCURL
+                    | Flags::DOTTED_UNDERLINE
+                    | Flags::DASHED_UNDERLINE,
+            ) {
+                attrs |= ATTR_UNDERLINE;
+            }
+            if flags.contains(Flags::INVERSE) {
+                attrs |= ATTR_INVERSE;
+            }
+            if flags.contains(Flags::HIDDEN) {
+                attrs |= ATTR_HIDDEN;
+            }
+            if flags.contains(Flags::STRIKEOUT) {
+                attrs |= ATTR_STRIKEOUT;
+            }
+            attrs
+        }
+
+        fn push_sgr_color(out: &mut String, color: Color, is_fg: bool) {
+            match color {
+                Color::Named(named) => {
+                    let base = if is_fg { 30 } else { 40 };
+                    let bright = if is_fg { 90 } else { 100 };
+                    let code = match named {
+                        NamedColor::Black | NamedColor::DimBlack => Some(base),
+                        NamedColor::Red | NamedColor::DimRed => Some(base + 1),
+                        NamedColor::Green | NamedColor::DimGreen => Some(base + 2),
+                        NamedColor::Yellow | NamedColor::DimYellow => Some(base + 3),
+                        NamedColor::Blue | NamedColor::DimBlue => Some(base + 4),
+                        NamedColor::Magenta | NamedColor::DimMagenta => Some(base + 5),
+                        NamedColor::Cyan | NamedColor::DimCyan => Some(base + 6),
+                        NamedColor::White | NamedColor::DimWhite => Some(base + 7),
+                        NamedColor::BrightBlack => Some(bright),
+                        NamedColor::BrightRed => Some(bright + 1),
+                        NamedColor::BrightGreen => Some(bright + 2),
+                        NamedColor::BrightYellow => Some(bright + 3),
+                        NamedColor::BrightBlue => Some(bright + 4),
+                        NamedColor::BrightMagenta => Some(bright + 5),
+                        NamedColor::BrightCyan => Some(bright + 6),
+                        NamedColor::BrightWhite => Some(bright + 7),
+                        _ => None,
+                    };
+                    if let Some(code) = code {
+                        let _ = write!(out, ";{code}");
+                    }
+                }
+                Color::Indexed(index) => {
+                    let prefix = if is_fg { 38 } else { 48 };
+                    let _ = write!(out, ";{prefix};5;{index}");
+                }
+                Color::Spec(rgb) => {
+                    let prefix = if is_fg { 38 } else { 48 };
+                    let _ = write!(out, ";{prefix};2;{};{};{}", rgb.r, rgb.g, rgb.b);
+                }
+            }
+        }
+
+        fn write_style(out: &mut String, style: CellStyle) {
+            out.push_str("\x1b[0");
+            if style.attrs & ATTR_BOLD != 0 {
+                out.push_str(";1");
+            }
+            if style.attrs & ATTR_DIM != 0 {
+                out.push_str(";2");
+            }
+            if style.attrs & ATTR_ITALIC != 0 {
+                out.push_str(";3");
+            }
+            if style.attrs & ATTR_UNDERLINE != 0 {
+                out.push_str(";4");
+            }
+            if style.attrs & ATTR_INVERSE != 0 {
+                out.push_str(";7");
+            }
+            if style.attrs & ATTR_HIDDEN != 0 {
+                out.push_str(";8");
+            }
+            if style.attrs & ATTR_STRIKEOUT != 0 {
+                out.push_str(";9");
+            }
+            if style.fg != Color::Named(NamedColor::Foreground) {
+                push_sgr_color(out, style.fg, true);
+            }
+            if style.bg != Color::Named(NamedColor::Background) {
+                push_sgr_color(out, style.bg, false);
+            }
+            out.push('m');
+        }
+
+        let default_style = CellStyle {
+            fg: Color::Named(NamedColor::Foreground),
+            bg: Color::Named(NamedColor::Background),
+            attrs: 0,
+        };
+
+        let line_count = (last_line - first_line + 1).max(0) as usize;
+        let mut ansi = String::with_capacity(line_count * cols.min(256) + 128);
+        let mut text = String::with_capacity(line_count * 64);
+
+        if alt_screen {
+            ansi.push_str("\x1b[?1049h\x1b[0m\x1b[2J\x1b[H\x1b[?25l");
+        } else {
+            ansi.push_str("\x1b[?1049l\x1b[0m\x1b[2J\x1b[3J\x1b[H\x1b[?25l");
+        }
+
+        let mut active_style = default_style;
+
+        for line_idx in first_line..=last_line {
+            let line = Line(line_idx);
+            let last_cell_flags = grid[line][Column(cols - 1)].flags;
+            let soft_wrap = !alt_screen
+                && line_idx < last_line
+                && last_cell_flags.contains(Flags::WRAPLINE)
+                && !last_cell_flags.contains(Flags::LEADING_WIDE_CHAR_SPACER);
+
+            let ansi_end_col = if soft_wrap {
+                cols
+            } else {
+                let mut end = cols;
+                while end > 0 {
+                    let cell = &grid[line][Column(end - 1)];
+                    let attrs = extract_attrs(cell.flags);
+                    let plain_space = cell.c == ' '
+                        && cell.zerowidth().is_none()
+                        && cell.bg == Color::Named(NamedColor::Background)
+                        && (attrs & (ATTR_INVERSE | ATTR_UNDERLINE | ATTR_STRIKEOUT)) == 0
+                        && !cell
+                            .flags
+                            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
+                    if plain_space {
+                        end -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                end
+            };
+
+            if alt_screen {
+                if active_style != default_style {
+                    ansi.push_str("\x1b[0m");
+                    active_style = default_style;
+                }
+                let _ = write!(ansi, "\x1b[{};1H", line_idx + 1);
+            }
+
+            let mut text_line = String::new();
+            for col in 0..ansi_end_col {
+                let cell = &grid[line][Column(col)];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                let style = CellStyle {
+                    fg: cell.fg,
+                    bg: cell.bg,
+                    attrs: extract_attrs(cell.flags),
+                };
+                if style != active_style {
+                    write_style(&mut ansi, style);
+                    active_style = style;
+                }
+                let ch = if cell.c.is_control() { ' ' } else { cell.c };
+                ansi.push(ch);
+                text_line.push(ch);
+                if let Some(zerowidth) = cell.zerowidth() {
+                    for &extra in zerowidth {
+                        if !extra.is_control() {
+                            ansi.push(extra);
+                            text_line.push(extra);
+                        }
+                    }
+                }
+            }
+
+            if !alt_screen && line_idx < last_line && !soft_wrap {
+                if active_style != default_style {
+                    ansi.push_str("\x1b[0m");
+                    active_style = default_style;
+                }
+                ansi.push_str("\r\n");
+            }
+
+            if soft_wrap {
+                text.push_str(&text_line);
+            } else {
+                text.push_str(text_line.trim_end_matches(' '));
+                if line_idx < last_line {
+                    text.push('\n');
+                }
+            }
+        }
+
+        if active_style != default_style {
+            ansi.push_str("\x1b[0m");
+        }
+        ansi.push_str(if app_cursor { "\x1b[?1h" } else { "\x1b[?1l" });
+        ansi.push_str(if bracketed_paste {
+            "\x1b[?2004h"
+        } else {
+            "\x1b[?2004l"
+        });
+        let _ = write!(ansi, "\x1b[{};{}H", cursor_row + 1, cursor_col + 1);
+        if cursor_visible {
+            ansi.push_str("\x1b[?25h");
+        }
+
+        Some(liteterm_native_api::PaneSnapshot {
+            cols: u16::try_from(cols).unwrap_or(u16::MAX),
+            rows: u16::try_from(rows).unwrap_or(u16::MAX),
+            cursor_col,
+            cursor_row,
+            cursor_visible,
+            alt_screen,
+            app_cursor,
+            bracketed_paste,
+            stream_id: self.api_stream_id,
+            cursor: self.api_output_cursor,
+            ansi,
+            text,
+        })
+    }
 }

@@ -1,0 +1,25 @@
+[Unit]
+Description=LiteTerm Multi-Tenant Remote Relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=liteterm
+Group=liteterm
+ExecStart=/usr/local/bin/liteterm-relay \
+  --listen 127.0.0.1:19530 \
+  --public-origin https://relay.your-domain.com \
+  --max-devices 200 \
+  --max-ws-per-device 6 \
+  --rate-limit-kbps 256
+# 若仅限个人或团队使用，可追加：--token 你的自定义邀请码
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,1434 @@
+//! LiteTerm 原生内置远程 Web 控制台（axum HTTP + WebSocket 服务端，同时支持中转隧道内存直调）。
+
+use std::{
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+use axum::{
+    body::{to_bytes, Body, Bytes},
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        ConnectInfo, Path as AxumPath, Query, Request, State,
+    },
+    http::{
+        header::{
+            CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, ORIGIN, REFERRER_POLICY, SET_COOKIE,
+            X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+        },
+        HeaderMap, HeaderName, HeaderValue, StatusCode,
+    },
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{delete, get, post},
+    Json, Router,
+};
+use futures_util::{SinkExt, StreamExt};
+use liteterm_native_api as api;
+use serde::Deserialize;
+use tokio::sync::{broadcast::error::RecvError, mpsc};
+
+use crate::{
+    connections::{AuthMethod, ConnectionStore},
+    keyring::KeyringEntry,
+};
+
+use super::{
+    assets,
+    auth::{RateLimiter, RemoteAuthManager, SessionStore},
+};
+
+pub const HEADER_BASE_PATH: &str = "x-liteterm-base-path";
+pub const HEADER_CLIENT_IP: &str = "x-liteterm-client-ip";
+pub const HEADER_HTTPS: &str = "x-liteterm-https";
+
+const MAX_REMOTE_BODY_BYTES: usize = 64 * 1024;
+const MAX_ACTIVE_REMOTE_WS: usize = 16;
+const WS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
+const CSP_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+
+#[derive(Clone)]
+pub struct RemoteAppState {
+    pub auth: Arc<RemoteAuthManager>,
+    pub rate_limiter: Arc<RateLimiter>,
+    pub sessions: Arc<SessionStore>,
+    pub bridge: api::Bridge,
+    pub outputs: api::OutputRegistry,
+    pub public_mode: bool,
+    pub local_port: u16,
+    pub active_ws: Arc<AtomicUsize>,
+}
+
+struct WsGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl WsGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
+        loop {
+            let current = counter.load(Ordering::Acquire);
+            if current >= MAX_ACTIVE_REMOTE_WS {
+                return None;
+            }
+            if counter
+                .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(Self {
+                    counter: Arc::clone(counter),
+                });
+            }
+        }
+    }
+}
+
+impl Drop for WsGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub fn build_remote_router(state: RemoteAppState) -> Router {
+    Router::new()
+        .route("/", get(serve_index))
+        .route("/app.js", get(serve_app_js))
+        .route("/xterm.js", get(serve_xterm_js))
+        .route("/xterm.css", get(serve_xterm_css))
+        .route("/manifest.webmanifest", get(serve_manifest))
+        .route("/icon-256.png", get(serve_icon_256))
+        .route("/icon-512.png", get(serve_icon_512))
+        .route("/auth-config", get(auth_config))
+        .route("/login", post(login))
+        .route("/logout", post(logout))
+        .route("/logout-all", post(logout_all))
+        .route("/meta", get(meta))
+        .route("/api/v1/tabs", get(list_tabs))
+        .route("/api/v1/tabs/local", post(open_local))
+        .route("/api/v1/tabs/ssh", post(open_ssh))
+        .route("/api/v1/tabs/{id}", delete(close_tab))
+        .route("/api/v1/tabs/{id}/read", get(read_tab))
+        .route("/api/v1/tabs/{id}/write", post(write_tab))
+        .route("/api/v1/tabs/{id}/snapshot", get(snapshot_tab))
+        .route("/api/v1/tabs/{id}/ws", get(ws_tab))
+        .route("/api/v1/saved-ssh", get(saved_ssh))
+        .route("/api/v1/saved-ssh/open", post(open_saved_ssh))
+        .fallback(remote_not_found)
+        .with_state(state)
+        .layer(middleware::from_fn(apply_security_headers))
+}
+
+async fn apply_security_headers(request: Request, next: Next) -> Response {
+    let is_mutating = matches!(
+        *request.method(),
+        axum::http::Method::POST
+            | axum::http::Method::PUT
+            | axum::http::Method::DELETE
+            | axum::http::Method::PATCH
+    );
+    if is_mutating {
+        let peer_addr = request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(addr)| *addr);
+        if !origin_matches(request.headers(), peer_addr) {
+            let mut rejected = json_error(
+                StatusCode::FORBIDDEN,
+                "forbidden_origin",
+                "拒绝跨站请求来源",
+            );
+            insert_security_headers(rejected.headers_mut());
+            return rejected;
+        }
+    }
+    let mut response = next.run(request).await;
+    insert_security_headers(response.headers_mut());
+    response
+}
+
+fn insert_security_headers(headers: &mut HeaderMap) {
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(CSP_POLICY),
+    );
+}
+
+fn json_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    let body = serde_json::json!({
+        "error": message.into(),
+        "code": code,
+    });
+    (status, [(CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
+fn json_ok(value: serde_json::Value) -> Response {
+    (StatusCode::OK, [(CACHE_CONTROL, "no-store")], Json(value)).into_response()
+}
+
+fn static_response(
+    bytes: &'static [u8],
+    content_type: &'static str,
+    cache: &'static str,
+) -> Response {
+    (
+        StatusCode::OK,
+        [(CONTENT_TYPE, content_type), (CACHE_CONTROL, cache)],
+        bytes,
+    )
+        .into_response()
+}
+
+async fn serve_index() -> Response {
+    static_response(assets::INDEX_HTML, "text/html; charset=utf-8", "no-store")
+}
+
+async fn serve_app_js() -> Response {
+    static_response(assets::APP_JS, "text/javascript; charset=utf-8", "no-store")
+}
+
+async fn serve_xterm_js() -> Response {
+    static_response(
+        assets::XTERM_JS,
+        "text/javascript; charset=utf-8",
+        "public, max-age=86400",
+    )
+}
+
+async fn serve_xterm_css() -> Response {
+    static_response(
+        assets::XTERM_CSS,
+        "text/css; charset=utf-8",
+        "public, max-age=86400",
+    )
+}
+
+async fn serve_manifest(extensions: axum::http::Extensions, headers: HeaderMap) -> Response {
+    let peer_addr = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| *addr);
+    let base_path = trusted_base_path(&headers, peer_addr);
+    let payload = assets::render_manifest(base_path);
+    (
+        StatusCode::OK,
+        [
+            (CONTENT_TYPE, "application/manifest+json; charset=utf-8"),
+            (CACHE_CONTROL, "no-store"),
+        ],
+        payload,
+    )
+        .into_response()
+}
+
+async fn serve_icon_256() -> Response {
+    static_response(assets::ICON_256_PNG, "image/png", "public, max-age=86400")
+}
+
+async fn serve_icon_512() -> Response {
+    static_response(assets::ICON_512_PNG, "image/png", "public, max-age=86400")
+}
+
+async fn remote_not_found() -> Response {
+    json_error(StatusCode::NOT_FOUND, "not_found", "not found")
+}
+
+// ---------------------------------------------------------------------------
+// Cookie / IP / Origin 辅助函数
+// ---------------------------------------------------------------------------
+
+pub fn extract_cookie_token(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        let Some((name, value)) = part.trim().split_once('=') else {
+            continue;
+        };
+        if name.trim() == "liteterm_remote" && !value.trim().is_empty() {
+            return Some(value.trim().to_string());
+        }
+    }
+    None
+}
+
+fn is_authenticated(state: &RemoteAppState, headers: &HeaderMap) -> bool {
+    let token = extract_cookie_token(headers);
+    state.sessions.validate(token.as_deref())
+}
+
+fn trusted_base_path(headers: &HeaderMap, peer: Option<SocketAddr>) -> &str {
+    // 仅内存隧道请求（无 TCP ConnectInfo）才可信携带 X-LiteTerm-Base-Path，防止局域网直连伪造。
+    if peer.is_none() {
+        if let Some(base) = headers
+            .get(HEADER_BASE_PATH)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| value.starts_with('/'))
+        {
+            return base;
+        }
+    }
+    "/"
+}
+
+fn extract_client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
+    if peer.is_none() {
+        if let Some(tunnel_ip) = headers
+            .get(HEADER_CLIENT_IP)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return tunnel_ip.to_string();
+        }
+    }
+    let peer_is_loopback = peer.is_some_and(|addr| addr.ip().is_loopback());
+    if peer_is_loopback {
+        if let Some(forwarded) = headers
+            .get("x-forwarded-for")
+            .and_then(|value| value.to_str().ok())
+        {
+            if let Some(last) = forwarded
+                .split(',')
+                .map(str::trim)
+                .rfind(|part| !part.is_empty())
+            {
+                return last.to_string();
+            }
+        }
+        if let Some(real_ip) = headers
+            .get("x-real-ip")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return real_ip.to_string();
+        }
+    }
+    peer.map(|addr| addr.ip().to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string())
+}
+
+fn request_is_https(headers: &HeaderMap, peer: Option<SocketAddr>) -> bool {
+    if peer.is_none() {
+        return headers
+            .get(HEADER_HTTPS)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    }
+    if peer.is_some_and(|addr| addr.ip().is_loopback()) {
+        return headers
+            .get("x-forwarded-proto")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"));
+    }
+    false
+}
+
+fn build_session_cookie(
+    value: &str,
+    base_path: &str,
+    secure: bool,
+    max_age: Option<u64>,
+) -> String {
+    let cookie_path = if base_path.is_empty() || base_path == "/" {
+        "/".to_string()
+    } else {
+        format!("{}/", base_path.trim_end_matches('/'))
+    };
+    let mut parts = vec![
+        format!("liteterm_remote={value}"),
+        "HttpOnly".to_string(),
+        "SameSite=Strict".to_string(),
+        format!("Path={cookie_path}"),
+    ];
+    if let Some(age) = max_age {
+        parts.push(format!("Max-Age={age}"));
+    }
+    if secure {
+        parts.push("Secure".to_string());
+    }
+    parts.join("; ")
+}
+
+fn normalize_host_port(host: &str, default_port: Option<&str>) -> String {
+    let lower = host.trim().to_ascii_lowercase();
+    if let Some(port) = default_port {
+        if let Some(stripped) = lower.strip_suffix(&format!(":{port}")) {
+            if !stripped.contains(':') || stripped.ends_with(']') {
+                return stripped.to_string();
+            }
+        }
+    }
+    lower
+}
+
+fn origin_matches(headers: &HeaderMap, peer: Option<SocketAddr>) -> bool {
+    let Some(origin) = headers
+        .get(ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return true;
+    };
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        Some("443")
+    } else if scheme.eq_ignore_ascii_case("http") {
+        Some("80")
+    } else {
+        return false;
+    };
+    let raw_origin_host = rest.split('/').next().unwrap_or_default().trim();
+    if raw_origin_host.is_empty() {
+        return false;
+    }
+    let origin_norm = normalize_host_port(raw_origin_host, default_port);
+
+    let mut allowed = Vec::new();
+    if let Some(host) = headers.get(HOST).and_then(|v| v.to_str().ok()) {
+        let host = host.trim();
+        if !host.is_empty() {
+            allowed.push(normalize_host_port(host, default_port));
+        }
+    }
+    let trust_proxy = peer.is_none() || peer.is_some_and(|addr| addr.ip().is_loopback());
+    if trust_proxy {
+        if let Some(xfh) = headers
+            .get("x-forwarded-host")
+            .and_then(|v| v.to_str().ok())
+        {
+            for item in xfh.split(',') {
+                let item = item.trim();
+                if !item.is_empty() {
+                    allowed.push(normalize_host_port(item, default_port));
+                }
+            }
+        }
+    }
+    allowed.iter().any(|candidate| candidate == &origin_norm)
+}
+
+async fn read_json_body<T: serde::de::DeserializeOwned>(body: Body) -> Result<T, Response> {
+    let bytes = to_bytes(body, MAX_REMOTE_BODY_BYTES).await.map_err(|_| {
+        json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "body_too_large",
+            "请求体超过 64KiB",
+        )
+    })?;
+    if bytes.is_empty() {
+        return serde_json::from_slice(b"{}")
+            .map_err(|_| json_error(StatusCode::BAD_REQUEST, "bad_request", "无效 JSON 请求体"));
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|_| json_error(StatusCode::BAD_REQUEST, "bad_request", "无效 JSON 请求体"))
+}
+
+// ---------------------------------------------------------------------------
+// 认证与元信息接口
+// ---------------------------------------------------------------------------
+
+async fn auth_config(State(state): State<RemoteAppState>) -> Response {
+    json_ok(serde_json::to_value(state.auth.public_config(state.public_mode)).unwrap_or_default())
+}
+
+#[derive(Deserialize, Default)]
+struct LoginPayload {
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    totp: String,
+}
+
+async fn login(
+    State(state): State<RemoteAppState>,
+    extensions: axum::http::Extensions,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let peer_addr = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| *addr);
+    let ip = extract_client_ip(&headers, peer_addr);
+    if let Err(retry_after) = state.rate_limiter.check(&ip) {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            format!("尝试过多，请 {retry_after} 秒后再试"),
+        );
+    }
+    let payload: LoginPayload = match read_json_body(body).await {
+        Ok(payload) => payload,
+        Err(response) => return response,
+    };
+    let auth = Arc::clone(&state.auth);
+    let verify_result =
+        tokio::task::spawn_blocking(move || auth.verify_login(&payload.password, &payload.totp))
+            .await
+            .unwrap_or_else(|_| Err("内部认证任务异常".to_string()));
+    if let Err(error) = verify_result {
+        let lock_secs = state.rate_limiter.record_failure(&ip);
+        let msg = if lock_secs > 0 {
+            format!("{error}（已锁定 {lock_secs} 秒）")
+        } else {
+            error
+        };
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized", msg);
+    }
+    state.rate_limiter.clear(&ip);
+    let token = match state.sessions.create() {
+        Ok(token) => token,
+        Err(error) => {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "session_failed", error)
+        }
+    };
+    let base_path = trusted_base_path(&headers, peer_addr);
+    let secure = request_is_https(&headers, peer_addr);
+    let cookie = build_session_cookie(&token, base_path, secure, None);
+
+    let mut response = json_ok(serde_json::json!({ "ok": true }));
+    if let Ok(header_val) = HeaderValue::from_str(&cookie) {
+        response.headers_mut().insert(SET_COOKIE, header_val);
+    }
+    response
+}
+
+async fn logout(
+    State(state): State<RemoteAppState>,
+    extensions: axum::http::Extensions,
+    headers: HeaderMap,
+) -> Response {
+    let peer_addr = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| *addr);
+    let Some(token) = extract_cookie_token(&headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Unauthorized");
+    };
+    if !state.sessions.validate(Some(&token)) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Unauthorized");
+    }
+    let revoked = usize::from(state.sessions.revoke(Some(&token)));
+    let base_path = trusted_base_path(&headers, peer_addr);
+    let secure = request_is_https(&headers, peer_addr);
+    let cookie = build_session_cookie("", base_path, secure, Some(0));
+    let mut response = json_ok(serde_json::json!({ "ok": true, "revoked": revoked }));
+    if let Ok(header_val) = HeaderValue::from_str(&cookie) {
+        response.headers_mut().insert(SET_COOKIE, header_val);
+    }
+    response
+}
+
+async fn logout_all(
+    State(state): State<RemoteAppState>,
+    extensions: axum::http::Extensions,
+    headers: HeaderMap,
+) -> Response {
+    let peer_addr = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| *addr);
+    if !is_authenticated(&state, &headers) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Unauthorized");
+    }
+    let revoked = state.sessions.revoke_all();
+    let base_path = trusted_base_path(&headers, peer_addr);
+    let secure = request_is_https(&headers, peer_addr);
+    let cookie = build_session_cookie("", base_path, secure, Some(0));
+    let mut response = json_ok(serde_json::json!({ "ok": true, "revoked": revoked }));
+    if let Ok(header_val) = HeaderValue::from_str(&cookie) {
+        response.headers_mut().insert(SET_COOKIE, header_val);
+    }
+    response
+}
+
+async fn meta(State(state): State<RemoteAppState>, headers: HeaderMap) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Unauthorized");
+    }
+    let pid = std::process::id();
+    let current = serde_json::json!({
+        "pid": pid,
+        "port": state.local_port,
+        "instance": "builtin",
+        "active": true,
+    });
+    json_ok(serde_json::json!({
+        "api": current,
+        "instances": [current],
+        "others": [],
+        "sessions": state.sessions.count(),
+        "auth": state.auth.public_config(state.public_mode),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 终端标签与已保存 SSH 书签接口
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+struct PaneQuery {
+    pane_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ReadQuery {
+    pane_id: Option<String>,
+    cursor: Option<u64>,
+    stream_id: Option<u64>,
+    limit: Option<usize>,
+    raw: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SnapshotQuery {
+    pane_id: Option<String>,
+    history_lines: Option<usize>,
+}
+
+fn clean_pane_id(pane_id: Option<String>) -> Option<String> {
+    pane_id.and_then(|value| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+}
+
+async fn resolve_pane(
+    state: &RemoteAppState,
+    tab_id: &str,
+    pane_id: Option<String>,
+) -> Result<String, Response> {
+    if let Some(pane_id) = clean_pane_id(pane_id) {
+        return Ok(pane_id);
+    }
+    match state
+        .bridge
+        .call(api::ApiOperation::ResolvePane {
+            tab_id: tab_id.to_owned(),
+        })
+        .await
+    {
+        Ok(api::ApiReply::PaneResolved { pane_id }) => Ok(pane_id),
+        Ok(_) => Err(json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unexpected_reply",
+            "主线程返回了不匹配的响应",
+        )),
+        Err(error) => Err(error.into_response()),
+    }
+}
+
+async fn list_tabs(State(state): State<RemoteAppState>, headers: HeaderMap) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Unauthorized");
+    }
+    match state.bridge.call(api::ApiOperation::ListTabs).await {
+        Ok(api::ApiReply::Tabs(tabs)) => {
+            json_ok(serde_json::to_value(tabs).unwrap_or_else(|_| serde_json::json!([])))
+        }
+        Ok(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unexpected_reply",
+            "主线程返回了不匹配的响应",
+        ),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn open_local(
+    State(state): State<RemoteAppState>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Unauthorized");
+    }
+    let request: api::OpenLocalRequest = match read_json_body(body).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    match state
+        .bridge
+        .call(api::ApiOperation::OpenLocal(request))
+        .await
+    {
+        Ok(api::ApiReply::Opened(tab)) => json_ok(serde_json::json!({
+            "id": tab.id,
+            "label": tab.label,
+        })),
+        Ok(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unexpected_reply",
+            "主线程返回了不匹配的响应",
+        ),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn open_ssh(State(state): State<RemoteAppState>, headers: HeaderMap, body: Body) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Unauthorized");
+    }
+    let request: api::OpenSshRequest = match read_json_body(body).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    match state.bridge.call(api::ApiOperation::OpenSsh(request)).await {
+        Ok(api::ApiReply::Opened(tab)) => json_ok(serde_json::json!({
+            "id": tab.id,
+            "label": tab.label,
+        })),
+        Ok(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unexpected_reply",
+            "主线程返回了不匹配的响应",
+        ),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn close_tab(
+    State(state): State<RemoteAppState>,
+    headers: HeaderMap,
+    AxumPath(tab_id): AxumPath<String>,
+    Query(query): Query<PaneQuery>,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Unauthorized");
+    }
+    match state
+        .bridge
+        .call(api::ApiOperation::Close {
+            tab_id,
+            pane_id: clean_pane_id(query.pane_id),
+        })
+        .await
+    {
+        Ok(api::ApiReply::Closed) => json_ok(serde_json::json!({ "ok": true })),
+        Ok(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unexpected_reply",
+            "主线程返回了不匹配的响应",
+        ),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn write_tab(
+    State(state): State<RemoteAppState>,
+    headers: HeaderMap,
+    AxumPath(tab_id): AxumPath<String>,
+    Query(query): Query<PaneQuery>,
+    body: Body,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Unauthorized");
+    }
+    let req: api::WriteRequest = match read_json_body(body).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    match state
+        .bridge
+        .call(api::ApiOperation::Write {
+            tab_id,
+            pane_id: clean_pane_id(query.pane_id),
+            data: req.data.into_bytes(),
+        })
+        .await
+    {
+        Ok(api::ApiReply::Written { .. }) => json_ok(serde_json::json!({ "ok": true })),
+        Ok(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unexpected_reply",
+            "主线程返回了不匹配的响应",
+        ),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn read_tab(
+    State(state): State<RemoteAppState>,
+    headers: HeaderMap,
+    AxumPath(tab_id): AxumPath<String>,
+    Query(query): Query<ReadQuery>,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Unauthorized");
+    }
+    let pane_id = match resolve_pane(&state, &tab_id, query.pane_id).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    match state.outputs.read_text(
+        &tab_id,
+        &pane_id,
+        query.stream_id,
+        query.cursor,
+        query.limit.unwrap_or(api::MAX_READ_BYTES),
+        !query.raw.unwrap_or(false),
+    ) {
+        Ok(read) => json_ok(serde_json::json!({
+            "data": read.data,
+            "cursor": read.cursor,
+            "truncated": read.truncated,
+            "stream_id": read.stream_id,
+            "pane_id": pane_id,
+        })),
+        Err(error) => error.into_response(),
+    }
+}
+
+fn snapshot_to_json(tab_id: &str, pane_id: &str, snap: &api::PaneSnapshot) -> serde_json::Value {
+    serde_json::json!({
+        "type": "snapshot",
+        "tab_id": tab_id,
+        "pane_id": pane_id,
+        "cols": snap.cols,
+        "rows": snap.rows,
+        "cursor_col": snap.cursor_col,
+        "cursor_row": snap.cursor_row,
+        "cursor_visible": snap.cursor_visible,
+        "alt_screen": snap.alt_screen,
+        "app_cursor": snap.app_cursor,
+        "bracketed_paste": snap.bracketed_paste,
+        "stream_id": snap.stream_id,
+        "cursor": snap.cursor,
+        "ansi": snap.ansi,
+        "text": snap.text,
+    })
+}
+
+async fn snapshot_tab(
+    State(state): State<RemoteAppState>,
+    headers: HeaderMap,
+    AxumPath(tab_id): AxumPath<String>,
+    Query(query): Query<SnapshotQuery>,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Unauthorized");
+    }
+    let pane_id = match resolve_pane(&state, &tab_id, query.pane_id).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let history = query
+        .history_lines
+        .unwrap_or(api::DEFAULT_SNAPSHOT_HISTORY_LINES)
+        .min(api::MAX_SNAPSHOT_HISTORY_LINES);
+    match state.outputs.snapshot(&tab_id, &pane_id, history) {
+        Ok(snap) => json_ok(snapshot_to_json(&tab_id, &pane_id, &snap)),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn saved_ssh(State(state): State<RemoteAppState>, headers: HeaderMap) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Unauthorized");
+    }
+    let groups = tokio::task::spawn_blocking(|| {
+        let store = ConnectionStore::load();
+        store
+            .groups
+            .iter()
+            .map(|(group_id, group)| {
+                let hosts: Vec<serde_json::Value> = group
+                    .hosts
+                    .iter()
+                    .map(|(host_id, host)| {
+                        let has_password = KeyringEntry::new(&host.user, &host.host, host.port)
+                            .retrieve_password()
+                            .ok()
+                            .flatten()
+                            .is_some();
+                        serde_json::json!({
+                            "id": host_id,
+                            "label": if host.label.is_empty() { &host.host } else { &host.label },
+                            "host": host.host,
+                            "port": host.port,
+                            "user": host.user,
+                            "auth": host.auth.to_string(),
+                            "has_password": has_password,
+                            "proxy_jump": !host.proxy_jump.trim().is_empty(),
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "id": group_id,
+                    "label": if group.label.is_empty() { group_id } else { &group.label },
+                    "hosts": hosts,
+                })
+            })
+            .collect::<Vec<serde_json::Value>>()
+    })
+    .await
+    .unwrap_or_default();
+    json_ok(serde_json::json!({ "groups": groups }))
+}
+
+#[derive(Deserialize)]
+struct OpenSavedSshPayload {
+    group: String,
+    host: String,
+}
+
+async fn open_saved_ssh(
+    State(state): State<RemoteAppState>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Unauthorized");
+    }
+    let payload: OpenSavedSshPayload = match read_json_body(body).await {
+        Ok(payload) => payload,
+        Err(resp) => return resp,
+    };
+    let resolved = tokio::task::spawn_blocking(
+        move || -> Result<api::OpenSshRequest, (StatusCode, &'static str, &'static str)> {
+            let store = ConnectionStore::load();
+            let Some(host) = store
+                .groups
+                .get(&payload.group)
+                .and_then(|group| group.hosts.get(&payload.host))
+            else {
+                return Err((StatusCode::NOT_FOUND, "not_found", "找不到这本书签"));
+            };
+            if !host.proxy_jump.trim().is_empty() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "这本书签配置了跳板机，当前接口还不支持",
+                ));
+            }
+
+            let mut password = None;
+            let mut key_path = None;
+            let auth_method = match host.auth {
+                AuthMethod::Keyring | AuthMethod::Password => {
+                    let stored = KeyringEntry::new(&host.user, &host.host, host.port)
+                        .retrieve_password()
+                        .ok()
+                        .flatten();
+                    let Some(secret) = stored else {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            "bad_request",
+                            "这本书签没有已保存的密码",
+                        ));
+                    };
+                    password = Some(secret);
+                    "password"
+                }
+                AuthMethod::Key => {
+                    if !host.key_path.trim().is_empty() {
+                        key_path = Some(host.key_path.clone());
+                        "key"
+                    } else {
+                        "agent"
+                    }
+                }
+                AuthMethod::Agent => "agent",
+            };
+
+            Ok(api::OpenSshRequest {
+                host: host.host.clone(),
+                port: host.port,
+                user: host.user.clone(),
+                password,
+                auth_method: Some(auth_method.to_string()),
+                key_path,
+                proxy_jump: None,
+            })
+        },
+    )
+    .await;
+
+    let req = match resolved {
+        Ok(Ok(req)) => req,
+        Ok(Err((status, code, msg))) => return json_error(status, code, msg),
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "读取 SSH 书签失败",
+            )
+        }
+    };
+    match state.bridge.call(api::ApiOperation::OpenSsh(req)).await {
+        Ok(api::ApiReply::Opened(tab)) => json_ok(serde_json::json!({
+            "id": tab.id,
+            "label": tab.label,
+        })),
+        Ok(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unexpected_reply",
+            "主线程返回了不匹配的响应",
+        ),
+        Err(error) => error.into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 终端 WebSocket（直连与中转隧道共用同一核心会话循环）
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WsClientMsg {
+    Write {
+        data: String,
+    },
+    Resync {
+        #[serde(default)]
+        history_lines: Option<usize>,
+    },
+    Ping,
+}
+
+/// 跨包多字节 UTF-8 拼接缓冲，保证发送给浏览器的每一段实时输出都是有效 UTF-8。
+#[derive(Default)]
+struct Utf8Chunker {
+    pending: Vec<u8>,
+}
+
+impl Utf8Chunker {
+    fn push(&mut self, bytes: &[u8]) -> String {
+        if bytes.is_empty() && self.pending.is_empty() {
+            return String::new();
+        }
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(error) => {
+                    let valid_up_to = error.valid_up_to();
+                    if valid_up_to > 0 {
+                        if let Ok(valid) = std::str::from_utf8(&self.pending[..valid_up_to]) {
+                            out.push_str(valid);
+                        }
+                        self.pending.drain(..valid_up_to);
+                    }
+                    match error.error_len() {
+                        Some(invalid_len) => {
+                            let skip = invalid_len.min(self.pending.len()).max(1);
+                            self.pending.drain(..skip);
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        if self.pending.len() > 4 {
+            let overflow = self.pending.len() - 3;
+            self.pending.drain(..overflow);
+        }
+        out
+    }
+
+    fn clear(&mut self) {
+        self.pending.clear();
+    }
+}
+
+async fn ws_tab(
+    State(state): State<RemoteAppState>,
+    extensions: axum::http::Extensions,
+    headers: HeaderMap,
+    AxumPath(tab_id): AxumPath<String>,
+    Query(query): Query<SnapshotQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let peer_addr = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| *addr);
+    let Some(session_token) = extract_cookie_token(&headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Unauthorized");
+    };
+    if !state.sessions.validate(Some(&session_token)) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Unauthorized");
+    }
+    if !origin_matches(&headers, peer_addr) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "forbidden_origin",
+            "拒绝跨站 WebSocket 来源",
+        );
+    }
+    let pane_id = match resolve_pane(&state, &tab_id, query.pane_id).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let history_lines = query
+        .history_lines
+        .unwrap_or(api::DEFAULT_SNAPSHOT_HISTORY_LINES)
+        .min(api::MAX_SNAPSHOT_HISTORY_LINES);
+    let rx = match state.outputs.subscribe(&tab_id, &pane_id) {
+        Ok((_, rx)) => rx,
+        Err(error) => return error.into_response(),
+    };
+    let Some(guard) = WsGuard::try_acquire(&state.active_ws) else {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_ws_connections",
+            "WebSocket 连接数已达上限",
+        );
+    };
+    ws.max_message_size(MAX_REMOTE_BODY_BYTES)
+        .on_upgrade(move |socket| {
+            run_direct_ws(
+                socket,
+                state,
+                session_token,
+                tab_id,
+                pane_id,
+                history_lines,
+                rx,
+                guard,
+            )
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_direct_ws(
+    socket: WebSocket,
+    state: RemoteAppState,
+    session_token: String,
+    tab_id: String,
+    pane_id: String,
+    history_lines: usize,
+    rx: tokio::sync::broadcast::Receiver<api::StreamEvent>,
+    guard: WsGuard,
+) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(128);
+    let (in_tx, in_rx) = mpsc::channel::<String>(64);
+
+    let core_task = tokio::spawn(run_terminal_ws_core(
+        state,
+        session_token,
+        tab_id,
+        pane_id,
+        history_lines,
+        rx,
+        in_rx,
+        out_tx,
+        guard,
+    ));
+
+    let mut heartbeat = tokio::time::interval(WS_HEARTBEAT_INTERVAL);
+    heartbeat.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = heartbeat.tick() => {
+                if ws_tx.send(Message::Ping(Bytes::new())).await.is_err() {
+                    break;
+                }
+            }
+            maybe_out = out_rx.recv() => {
+                let Some(text) = maybe_out else {
+                    let _ = ws_tx.send(Message::Close(None)).await;
+                    break;
+                };
+                if ws_tx.send(Message::Text(text.into())).await.is_err() {
+                    break;
+                }
+            }
+            maybe_in = ws_rx.next() => {
+                match maybe_in {
+                    Some(Ok(Message::Text(text))) => {
+                        if in_tx.send(text.to_string()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if ws_tx.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => {}
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                }
+            }
+        }
+    }
+    drop(in_tx);
+    core_task.abort();
+}
+
+/// 供 `relay_client` 为中转过来的浏览器 WebSocket 打开虚拟终端流（复用完全相同的安全鉴权与实时推送逻辑）。
+pub async fn open_tunneled_ws(
+    state: RemoteAppState,
+    path: &str,
+    query: &str,
+    headers: &HeaderMap,
+) -> Result<(mpsc::Sender<String>, mpsc::Receiver<String>), (u16, String)> {
+    let Some(session_token) = extract_cookie_token(headers) else {
+        return Err((401, "Unauthorized".to_string()));
+    };
+    if !state.sessions.validate(Some(&session_token)) {
+        return Err((401, "Unauthorized".to_string()));
+    }
+    if !origin_matches(headers, None) {
+        return Err((403, "拒绝跨站 WebSocket 来源".to_string()));
+    }
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    if parts.len() != 5 || parts[..3] != ["api", "v1", "tabs"] || parts[4] != "ws" {
+        return Err((403, "不支持的 WebSocket 路径".to_string()));
+    }
+    let tab_id = parts[3].to_string();
+    let mut pane_id_param: Option<String> = None;
+    let mut history_lines = api::DEFAULT_SNAPSHOT_HISTORY_LINES;
+    for pair in query.split('&').filter(|part| !part.is_empty()) {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "pane_id" && !v.is_empty() {
+                pane_id_param = Some(v.to_string());
+            } else if k == "history_lines" {
+                if let Ok(parsed) = v.parse::<usize>() {
+                    history_lines = parsed.min(api::MAX_SNAPSHOT_HISTORY_LINES);
+                }
+            }
+        }
+    }
+    let pane_id = match resolve_pane(&state, &tab_id, pane_id_param).await {
+        Ok(id) => id,
+        Err(_) => return Err((404, "标签或面板不存在".to_string())),
+    };
+    let rx = match state.outputs.subscribe(&tab_id, &pane_id) {
+        Ok((_, rx)) => rx,
+        Err(error) => return Err((error.status().as_u16(), error.message().to_string())),
+    };
+    let Some(guard) = WsGuard::try_acquire(&state.active_ws) else {
+        return Err((429, "WebSocket 连接数已达上限".to_string()));
+    };
+
+    let (out_tx, out_rx) = mpsc::channel::<String>(128);
+    let (in_tx, in_rx) = mpsc::channel::<String>(64);
+    tokio::spawn(run_terminal_ws_core(
+        state,
+        session_token,
+        tab_id,
+        pane_id,
+        history_lines,
+        rx,
+        in_rx,
+        out_tx,
+        guard,
+    ));
+    Ok((in_tx, out_rx))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_terminal_ws_core(
+    state: RemoteAppState,
+    session_token: String,
+    tab_id: String,
+    pane_id: String,
+    default_history_lines: usize,
+    mut rx: tokio::sync::broadcast::Receiver<api::StreamEvent>,
+    mut in_rx: mpsc::Receiver<String>,
+    out_tx: mpsc::Sender<String>,
+    _guard: WsGuard,
+) {
+    let mut revocation_rx = state.sessions.subscribe_revocations();
+    let mut utf8 = Utf8Chunker::default();
+    let (mut current_stream_id, mut last_sent_cursor) =
+        match state
+            .outputs
+            .snapshot(&tab_id, &pane_id, default_history_lines)
+        {
+            Ok(snap) => {
+                let text = snapshot_to_json(&tab_id, &pane_id, &snap).to_string();
+                if out_tx.send(text).await.is_err() {
+                    return;
+                }
+                (snap.stream_id, snap.cursor)
+            }
+            Err(error) => {
+                let _ = out_tx
+                    .send(
+                        serde_json::json!({
+                            "type": "error",
+                            "code": error.code(),
+                            "error": error.message(),
+                        })
+                        .to_string(),
+                    )
+                    .await;
+                return;
+            }
+        };
+
+    loop {
+        tokio::select! {
+            changed = revocation_rx.changed() => {
+                if changed.is_err() || !state.sessions.is_active(&session_token) {
+                    let _ = out_tx
+                        .send(
+                            serde_json::json!({
+                                "type": "closed",
+                                "stream_id": current_stream_id,
+                                "reason": "登录会话已下线，请重新登录",
+                            })
+                            .to_string(),
+                        )
+                        .await;
+                    break;
+                }
+            }
+            event = rx.recv() => {
+                match event {
+                    Ok(api::StreamEvent::Output { stream_id, cursor, data }) => {
+                        if stream_id != current_stream_id || cursor <= last_sent_cursor {
+                            continue;
+                        }
+                        let start_cursor = cursor.saturating_sub(data.len() as u64);
+                        let slice = if start_cursor < last_sent_cursor {
+                            let skip = usize::try_from(last_sent_cursor - start_cursor)
+                                .unwrap_or(data.len())
+                                .min(data.len());
+                            &data[skip..]
+                        } else {
+                            &data[..]
+                        };
+                        last_sent_cursor = cursor;
+                        let text = utf8.push(slice);
+                        if !text.is_empty() {
+                            let payload = serde_json::json!({
+                                "type": "output",
+                                "stream_id": stream_id,
+                                "cursor": cursor,
+                                "data": text,
+                            })
+                            .to_string();
+                            if out_tx.send(payload).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(api::StreamEvent::Resize { stream_id, cols, rows }) => {
+                        if stream_id != current_stream_id {
+                            continue;
+                        }
+                        let payload = serde_json::json!({
+                            "type": "resize",
+                            "stream_id": stream_id,
+                            "cols": cols,
+                            "rows": rows,
+                        })
+                        .to_string();
+                        if out_tx.send(payload).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(api::StreamEvent::Closed { stream_id }) => {
+                        if stream_id != current_stream_id {
+                            continue;
+                        }
+                        let _ = out_tx
+                            .send(
+                                serde_json::json!({
+                                    "type": "closed",
+                                    "stream_id": stream_id,
+                                    "reason": "终端会话已结束或重连",
+                                })
+                                .to_string(),
+                            )
+                            .await;
+                        break;
+                    }
+                    Err(RecvError::Lagged(_)) => {
+                        utf8.clear();
+                        match state.outputs.snapshot(&tab_id, &pane_id, default_history_lines) {
+                            Ok(snap) => {
+                                current_stream_id = snap.stream_id;
+                                last_sent_cursor = snap.cursor;
+                                if out_tx
+                                    .send(snapshot_to_json(&tab_id, &pane_id, &snap).to_string())
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    Err(RecvError::Closed) => break,
+                }
+            }
+            incoming = in_rx.recv() => {
+                let Some(text) = incoming else {
+                    break;
+                };
+                let Ok(msg) = serde_json::from_str::<WsClientMsg>(&text) else {
+                    continue;
+                };
+                match msg {
+                    WsClientMsg::Write { data } => {
+                        if data.is_empty() {
+                            continue;
+                        }
+                        if let Err(error) = state
+                            .bridge
+                            .call(api::ApiOperation::Write {
+                                tab_id: tab_id.clone(),
+                                pane_id: Some(pane_id.clone()),
+                                data: data.into_bytes(),
+                            })
+                            .await
+                        {
+                            let _ = out_tx
+                                .send(
+                                    serde_json::json!({
+                                        "type": "error",
+                                        "code": error.code(),
+                                        "error": error.message(),
+                                    })
+                                    .to_string(),
+                                )
+                                .await;
+                        }
+                    }
+                    WsClientMsg::Resync { history_lines } => {
+                        utf8.clear();
+                        let lines = history_lines
+                            .unwrap_or(default_history_lines)
+                            .min(api::MAX_SNAPSHOT_HISTORY_LINES);
+                        if let Ok(snap) = state.outputs.snapshot(&tab_id, &pane_id, lines) {
+                            current_stream_id = snap.stream_id;
+                            last_sent_cursor = snap.cursor;
+                            if out_tx
+                                .send(snapshot_to_json(&tab_id, &pane_id, &snap).to_string())
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    WsClientMsg::Ping => {
+                        if out_tx
+                            .send(serde_json::json!({ "type": "pong" }).to_string())
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

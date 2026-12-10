@@ -30,6 +30,9 @@ pub const MAX_SIDEBAR_WIDTH: u32 = 500;
 pub const DEFAULT_SIDEBAR_WIDTH: u32 = 220;
 pub const MIN_ZMODEM_TIMEOUT_SECS: u32 = 5;
 pub const MAX_ZMODEM_TIMEOUT_SECS: u32 = 3600;
+pub const DEFAULT_REMOTE_PORT: u16 = 19528;
+pub const MIN_REMOTE_PORT: u16 = 1024;
+pub const MAX_REMOTE_PORT: u16 = 65535;
 static SETTINGS_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,6 +45,7 @@ pub struct Settings {
     pub ssh: SshSettings,
     pub zmodem: ZmodemSettings,
     pub shortcuts: ShortcutSettings,
+    pub remote: RemoteSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +93,20 @@ pub struct ZmodemSettings {
     pub auto_detect: bool,
     pub download_dir: String,
     pub timeout_secs: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RemoteSettings {
+    pub enabled: bool,
+    pub port: u16,
+    /// `"loopback"`（仅本机 127.0.0.1，配合公网中转推荐）或 `"lan"`（局域网 0.0.0.0）
+    pub bind_mode: String,
+    pub relay_enabled: bool,
+    /// 自建公网中转服务器地址（例如 `https://relay.example.com`）
+    pub relay_url: String,
+    /// 可选：若中转服务器启用了 `--token`，填写对应接入令牌
+    pub relay_token: String,
 }
 
 // --- Font normalization ---
@@ -178,6 +196,19 @@ impl Default for ZmodemSettings {
             auto_detect: true,
             download_dir: default_download_directory().to_string_lossy().into_owned(),
             timeout_secs: 60,
+        }
+    }
+}
+
+impl Default for RemoteSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: DEFAULT_REMOTE_PORT,
+            bind_mode: "loopback".to_string(),
+            relay_enabled: false,
+            relay_url: String::new(),
+            relay_token: String::new(),
         }
     }
 }
@@ -446,6 +477,25 @@ impl Settings {
             ));
         } else if self.zmodem.download_dir != trimmed_download_dir {
             self.zmodem.download_dir = trimmed_download_dir.to_string();
+        }
+
+        if self.remote.port < MIN_REMOTE_PORT {
+            self.remote.port = DEFAULT_REMOTE_PORT;
+            warnings.push(format!(
+                "远程控制端口无效（需在 {MIN_REMOTE_PORT}..={MAX_REMOTE_PORT}），已恢复默认 {DEFAULT_REMOTE_PORT}"
+            ));
+        }
+        if !matches!(self.remote.bind_mode.as_str(), "loopback" | "lan") {
+            self.remote.bind_mode = "loopback".to_string();
+            warnings.push("远程控制监听模式无效，已恢复为仅本机模式".to_string());
+        }
+        let trimmed_relay_url = self.remote.relay_url.trim().to_string();
+        if self.remote.relay_url != trimmed_relay_url {
+            self.remote.relay_url = trimmed_relay_url;
+        }
+        let trimmed_relay_token = self.remote.relay_token.trim().to_string();
+        if self.remote.relay_token != trimmed_relay_token {
+            self.remote.relay_token = trimmed_relay_token;
         }
 
         warnings

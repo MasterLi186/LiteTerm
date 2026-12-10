@@ -122,6 +122,7 @@ impl App {
                     self.sidebar.width = new_settings.appearance.sidebar_width as f32;
                     self.sidebar.visible = new_settings.appearance.show_sidebar;
                     self.settings = new_settings;
+                    self.remote_controller.apply_settings(&self.settings.remote);
                     self.settings_panel.mark_saved(&self.settings);
                     if font_changed {
                         self.sync_terminal_size();
@@ -130,6 +131,124 @@ impl App {
                 }
             }
         }
+    }
+
+    pub(super) fn apply_remote_panel_commands(&mut self, window: &Window) {
+        let commands = self.settings_panel.take_remote_commands();
+        if commands.is_empty() {
+            return;
+        }
+        for cmd in commands {
+            match cmd {
+                settings_panel::RemotePanelCommand::SetPassword(password) => {
+                    match self.remote_controller.set_persistent_password(&password) {
+                        Ok(()) => self.settings_panel.set_remote_feedback(
+                            settings_panel::RemoteFeedbackScope::Password,
+                            "✓ 持久化强口令已保存并立即生效（后续无需再使用临时口令）。".into(),
+                            false,
+                        ),
+                        Err(err) => self.settings_panel.set_remote_feedback(
+                            settings_panel::RemoteFeedbackScope::Password,
+                            err,
+                            true,
+                        ),
+                    }
+                }
+                settings_panel::RemotePanelCommand::EnableTotp => {
+                    match self.remote_controller.enable_totp() {
+                        Ok(info) => {
+                            self.settings_panel.set_remote_totp_setup(Some(info));
+                            self.settings_panel.set_remote_feedback(
+                                settings_panel::RemoteFeedbackScope::Totp,
+                                "✓ 已生成并启用 2FA 动态口令，请将密钥录入认证器并点击「测试验证」。"
+                                    .into(),
+                                false,
+                            );
+                        }
+                        Err(err) => self.settings_panel.set_remote_feedback(
+                            settings_panel::RemoteFeedbackScope::Totp,
+                            err,
+                            true,
+                        ),
+                    }
+                }
+                settings_panel::RemotePanelCommand::DisableTotp => {
+                    match self.remote_controller.disable_totp() {
+                        Ok(()) => {
+                            self.settings_panel.set_remote_totp_setup(None);
+                            self.settings_panel.set_remote_feedback(
+                                settings_panel::RemoteFeedbackScope::Totp,
+                                "已关闭 2FA 动态口令验证。".into(),
+                                false,
+                            );
+                        }
+                        Err(err) => self.settings_panel.set_remote_feedback(
+                            settings_panel::RemoteFeedbackScope::Totp,
+                            err,
+                            true,
+                        ),
+                    }
+                }
+                settings_panel::RemotePanelCommand::VerifyTotp(code) => {
+                    match self.remote_controller.verify_totp_probe(&code) {
+                        Ok(()) => self.settings_panel.set_remote_feedback(
+                            settings_panel::RemoteFeedbackScope::Totp,
+                            "✓ 2FA 6 位动态口令验证通过，认证器时间同步正常。".into(),
+                            false,
+                        ),
+                        Err(err) => self.settings_panel.set_remote_feedback(
+                            settings_panel::RemoteFeedbackScope::Totp,
+                            err,
+                            true,
+                        ),
+                    }
+                }
+                settings_panel::RemotePanelCommand::RevokeAllSessions => {
+                    let count = self.remote_controller.revoke_all_sessions();
+                    self.settings_panel.set_remote_feedback(
+                        settings_panel::RemoteFeedbackScope::Status,
+                        format!("✓ 已强制下线 {count} 个已登录远程会话。"),
+                        false,
+                    );
+                }
+                settings_panel::RemotePanelCommand::RestartService => {
+                    self.remote_controller.restart();
+                    self.settings_panel.set_remote_feedback(
+                        settings_panel::RemoteFeedbackScope::Status,
+                        "✓ 已重启远程控制与中转连接。".into(),
+                        false,
+                    );
+                }
+                settings_panel::RemotePanelCommand::CopyText { label, text } => {
+                    let scope = if label.contains("2FA") || label.contains("otpauth") {
+                        settings_panel::RemoteFeedbackScope::Totp
+                    } else {
+                        settings_panel::RemoteFeedbackScope::Status
+                    };
+                    if let Some(cb) = &mut self.clipboard {
+                        match cb.set_text(&text) {
+                            Ok(()) => self.settings_panel.set_remote_feedback(
+                                scope,
+                                format!("✓ 已复制{label}到剪贴板。"),
+                                false,
+                            ),
+                            Err(err) => self.settings_panel.set_remote_feedback(
+                                scope,
+                                format!("复制{label}失败：{err}"),
+                                true,
+                            ),
+                        }
+                    } else {
+                        self.settings_panel.set_remote_feedback(
+                            scope,
+                            "系统剪贴板不可用，请手动选中复制。".into(),
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+        window.request_redraw();
     }
 
     pub(super) fn handle_terminal_context_action(&mut self, term_menu_action: Option<&str>) {

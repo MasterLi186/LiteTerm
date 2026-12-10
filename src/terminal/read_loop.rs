@@ -154,11 +154,11 @@ pub fn read_loop_with_zmodem<F, G, H, V, S>(
             break;
         }
         if !control.replay.is_empty() {
-            visible_output(&control.replay);
             let events = terminal
                 .lock()
                 .unwrap()
                 .process_pty_output(&mut parser, &control.replay);
+            visible_output(&control.replay);
             for event in events {
                 integration_event(event);
             }
@@ -180,11 +180,11 @@ pub fn read_loop_with_zmodem<F, G, H, V, S>(
                     discard_through_sequence =
                         discard_through_sequence.max(*reader_sequence.lock().unwrap());
                 } else if !output.replay.is_empty() {
-                    visible_output(&output.replay);
                     let events = terminal
                         .lock()
                         .unwrap()
                         .process_pty_output(&mut parser, &output.replay);
+                    visible_output(&output.replay);
                     for event in events {
                         integration_event(event);
                     }

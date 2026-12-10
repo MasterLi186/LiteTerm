@@ -147,6 +147,7 @@ pub(super) struct App {
     api_streams: HashMap<String, (String, u64)>,
     api_ephemeral_tabs: HashSet<String>,
     api_server: Option<HttpApiServer>,
+    remote_controller: remote::RemoteController,
     /// Custom title-bar close button requests a normal event-loop shutdown.
     exit_requested: bool,
 }
@@ -210,6 +211,9 @@ impl App {
                 )
             }
         };
+        let mut remote_controller =
+            remote::RemoteController::new(proxy.clone(), api_outputs.clone());
+        remote_controller.apply_settings(&settings.remote);
         let mut sidebar = Sidebar::new();
         sidebar.width = settings.appearance.sidebar_width as f32;
         sidebar.visible = settings.appearance.show_sidebar;
@@ -362,6 +366,7 @@ impl App {
             api_streams: HashMap::new(),
             api_ephemeral_tabs: HashSet::new(),
             api_server,
+            remote_controller,
             exit_requested: false,
         }
     }

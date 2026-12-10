@@ -1,0 +1,7 @@
+# 将 relay.your-domain.com 替换为已解析到本服务器的域名
+# Caddy 会自动申请并续期 Let's Encrypt HTTPS 证书，同时原生支持 WebSocket 反代
+relay.your-domain.com {
+    reverse_proxy 127.0.0.1:19530 {
+        flush_interval -1
+    }
+}

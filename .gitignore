@@ -8,3 +8,5 @@
 158BitNet/
 credentials.enc
 passwords.toml
+__pycache__/
+*.pyc

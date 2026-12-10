@@ -47,6 +47,9 @@ pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 pub const TOKEN_FILE_NAME: &str = "native-api-token";
 pub const PORT_FILE_NAME: &str = "native-api-port";
+pub const INSTANCES_DIR_NAME: &str = "native-api-instances";
+pub const DEFAULT_API_PORT: u16 = 19526;
+pub const MAX_API_PORT_ATTEMPTS: u16 = 10;
 
 // ---------------------------------------------------------------------------
 // Typed requests, operations, and replies
@@ -456,6 +459,7 @@ impl fmt::Debug for Bridge {
 
 #[path = "api/output.rs"]
 mod output;
+pub use liteterm_relay::protocol as relay_protocol;
 #[path = "api/server.rs"]
 mod server;
 

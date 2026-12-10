@@ -1,0 +1,1673 @@
+const loginView = document.querySelector("#login");
+const appView = document.querySelector("#app");
+const loginForm = document.querySelector("#login-form");
+const loginError = document.querySelector("#login-error");
+const statusLine = document.querySelector("#status");
+const notice = document.querySelector("#notice");
+const tabList = document.querySelector("#tabs");
+const instanceSelect = document.querySelector("#instance-select");
+const screen = document.querySelector("#screen");
+const screenStage = document.querySelector("#screen-stage");
+const readerView = document.querySelector("#reader");
+const readerText = document.querySelector("#reader-text");
+const readerInfo = document.querySelector("#reader-info");
+const toggleReaderButton = document.querySelector("#toggle-reader");
+const toggleToolsButton = document.querySelector("#toggle-tools");
+const toolsBar = document.querySelector("#tools");
+const promptInput = document.querySelector("#prompt-input");
+const promptSend = document.querySelector("#prompt-send");
+const promptPaste = document.querySelector("#prompt-paste");
+const jumpBottom = document.querySelector("#jump-bottom");
+const keys = document.querySelector("#keys");
+
+const KEYS = [
+  ["Esc", "\u001b"],
+  ["Tab", "\t"],
+  ["Ctrl+C", "\u0003"],
+  ["↑", "\u001b[A"],
+  ["↓", "\u001b[B"],
+  ["←", "\u001b[D"],
+  ["→", "\u001b[C"],
+  ["Home", "\u001b[H"],
+  ["End", "\u001b[F"],
+  ["Enter", "\r"],
+  ["y", "y"],
+  ["n", "n"],
+  ["清行", "\u0015"],
+  ["Ctrl+D", "\u0004"],
+  ["Ctrl+Z", "\u001a"],
+  ["Ctrl+L", "\u000c"],
+];
+
+let term = null;
+let generation = 0;
+let knownTabs = [];
+let savedGroups = [];
+const expandedGroups = new Set();
+let currentTab = null;
+let currentPane = null;
+let cursor = null;
+let streamId = null;
+let turn = Promise.resolve();
+let pending = "";
+let flushTimer = null;
+let tabsTimer = null;
+let activeSocket = null;
+let reconnectTimer = null;
+let remoteSizeSynced = false;
+let manualSizeOverride = false;
+let remoteBracketedPaste = false;
+let readerMode = false;
+let readerTimer = null;
+let lastSnapshotText = null;
+let wsSupported = true;
+let activeInstancePid = null;
+let availableInstances = [];
+const drawerQuery = window.matchMedia("(max-width: 820px)");
+
+function setDrawer(open) {
+  const narrow = drawerQuery.matches;
+  const shown = Boolean(open && narrow);
+  document.body.classList.toggle("drawer-open", shown);
+  document.querySelector("#drawer-backdrop").hidden = !shown;
+  document.querySelector("#open-drawer").setAttribute("aria-expanded", shown ? "true" : "false");
+  if (shown) {
+    refreshTabs().catch((error) => {
+      if (error.status !== 401) setStatus(error.message);
+    });
+  }
+}
+
+function updateDrawerButton() {
+  const button = document.querySelector("#open-drawer");
+  const tab = knownTabs.find((item) => item.id === currentTab);
+  button.textContent = tab && tab.label ? tab.label : "标签";
+}
+
+
+function setStatus(text) {
+  statusLine.textContent = text;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function closeActiveSocket() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  if (activeSocket) {
+    const sock = activeSocket;
+    activeSocket = null;
+    sock.onopen = null;
+    sock.onmessage = null;
+    sock.onerror = null;
+    sock.onclose = null;
+    try {
+      sock.close();
+    } catch (_error) {}
+  }
+}
+
+function handleUnauthorized(message = "登录已失效，请重新输入口令") {
+  generation += 1;
+  closeActiveSocket();
+  if (tabsTimer) {
+    clearInterval(tabsTimer);
+    tabsTimer = null;
+  }
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  pending = "";
+  setDrawer(false);
+  appView.style.display = "none";
+  loginView.style.display = "grid";
+  loginError.textContent = message;
+  const password = document.querySelector("#password");
+  if (password) password.focus();
+}
+
+const BASE_PATH = (() => {
+  const path = location.pathname || "/";
+  if (path === "/") return "";
+  return path.endsWith("/") ? path.slice(0, -1) : path.replace(/\/[^/]*$/, "");
+})();
+
+function endpoint(path) {
+  if (!path.startsWith("/")) return `${BASE_PATH}/${path}`;
+  return `${BASE_PATH}${path}`;
+}
+
+async function api(path, options = {}) {
+  const response = await fetch(endpoint(path), {
+    ...options,
+    headers: { ...(options.headers || {}) },
+  });
+  const text = await response.text();
+  let body = null;
+  if (text) {
+    try {
+      body = JSON.parse(text);
+    } catch (_error) {
+      body = { error: text };
+    }
+  }
+  if (!response.ok) {
+    const message = body && body.error ? body.error : response.statusText;
+    const error = new Error(message);
+    error.status = response.status;
+    if (response.status === 401 && path !== "/login" && appView.style.display !== "none") {
+      handleUnauthorized();
+    }
+    throw error;
+  }
+  return body;
+}
+
+function ensureTerminal() {
+  if (term) return;
+  const cols = Number(document.querySelector("#cols").value) || 200;
+  const rows = Number(document.querySelector("#rows").value) || 50;
+  term = new Terminal({
+    cols,
+    rows,
+    fontSize: 14,
+    fontFamily: '"DejaVu Sans Mono", "Noto Sans Mono CJK SC", "Noto Sans Mono", monospace',
+    cursorBlink: true,
+    convertEol: false,
+    disableStdin: true,
+    scrollback: 3000,
+    theme: {
+      background: "#0c0e13",
+      foreground: "#ebe6dc",
+      cursor: "#e0a45a",
+    },
+  });
+  term.open(screenStage || screen);
+  // disableStdin 让 xterm 不再把颜色、光标、型号查询的应答写进会话。
+  // 键盘和输入法在这里单独收下，只发送用户实际输入的内容。
+  // 桌面 keydown 和紧接着的 input 会带同一段文字，40ms 内的重复只发一次。
+  const field = term.textarea;
+  let lastComposition = 0;
+  let echoed = "";
+  let echoedAt = 0;
+  function sendUserText(text) {
+    if (!text) return;
+    if (text === "\r" && performance.now() - lastComposition < 80) return;
+    const now = performance.now();
+    if (now - echoedAt < 40 && echoed.endsWith(text)) {
+      echoed = echoed.slice(0, -text.length);
+      return;
+    }
+    if (now - echoedAt > 40) echoed = "";
+    echoed = (echoed + text).slice(-128);
+    echoedAt = now;
+    enqueue(text);
+    revealCursor();
+  }
+  term.attachCustomKeyEventHandler((event) => {
+    if (event.type !== "keydown") return false;
+    if (event.isComposing || event.key === "Process" || event.keyCode === 229) return false;
+    const data = encodeKey(event);
+    if (data != null) sendUserText(data);
+    return false;
+  });
+  field.addEventListener("compositionstart", () => {
+    field.dataset.composing = "1";
+    revealCursor();
+  });
+  field.addEventListener("compositionend", (event) => {
+    delete field.dataset.composing;
+    lastComposition = performance.now();
+    const text = event.data || field.value;
+    if (text) {
+      sendUserText(text);
+      field.value = "";
+      return;
+    }
+    setTimeout(() => {
+      if (!field.value) return;
+      sendUserText(field.value);
+      field.value = "";
+    }, 0);
+  });
+  field.addEventListener("input", (event) => {
+    if (field.dataset.composing) return;
+    const type = event.inputType || "";
+    if (type === "insertCompositionText" || type === "deleteCompositionText") return;
+    if (type === "deleteContentBackward") sendUserText("\u007f");
+    else if (type === "insertLineBreak" || type === "insertParagraph") sendUserText("\r");
+    else if (
+      type === "insertText"
+      || type === "insertFromPaste"
+      || type === "insertReplacementText"
+      || type === "insertFromDrop"
+      || type === ""
+    ) sendUserText(event.data || "");
+    if (!field.dataset.composing) field.value = "";
+  });
+  let mouseDownPos = null;
+  screen.addEventListener("mousedown", (event) => {
+    mouseDownPos = { x: event.clientX, y: event.clientY };
+  });
+  screen.addEventListener("mouseup", (event) => {
+    if (!mouseDownPos) return;
+    const dx = Math.abs(event.clientX - mouseDownPos.x);
+    const dy = Math.abs(event.clientY - mouseDownPos.y);
+    mouseDownPos = null;
+    if (dx < 8 && dy < 8) {
+      term.focus();
+    }
+  });
+  installTouchScroll();
+  const viewport = term.element && term.element.querySelector(".xterm-viewport");
+  if (viewport) {
+    viewport.addEventListener("wheel", () => {
+      requestAnimationFrame(syncStickToBottom);
+    }, { passive: true });
+  }
+  screen.addEventListener("wheel", () => {
+    requestAnimationFrame(syncStickToBottom);
+  }, { passive: true });
+  screen.addEventListener("paste", (event) => {
+    const text = event.clipboardData && event.clipboardData.getData("text");
+    if (!text) return;
+    event.preventDefault();
+    sendUserText(text);
+  });
+  fitRows();
+  term.focus();
+}
+
+let stickToBottom = true;
+let touchMomentumFrame = 0;
+
+function cellHeightPx() {
+  const cell = term && term._core && term._core._renderService && term._core._renderService.dimensions.css.cell;
+  return cell && cell.height ? cell.height : 16;
+}
+
+function cellWidthPx() {
+  const cell = term && term._core && term._core._renderService && term._core._renderService.dimensions.css.cell;
+  return cell && cell.width ? cell.width : 8.4;
+}
+
+function syncStageWidth() {
+  if (!term || !screenStage) return;
+  const buf = term.buffer && term.buffer.active;
+  const cw = cellWidthPx();
+  const minWidth = Math.max(0, screen.clientWidth - 12);
+  if (!buf) {
+    screenStage.style.width = `${minWidth}px`;
+    return;
+  }
+  const reusableCell = buf.getNullCell ? buf.getNullCell() : null;
+  let maxCols = Math.min(term.cols, (buf.cursorX || 0) + 2);
+  // 扫描最近最多 400 行（含当前可视区）找实际可见内容的最右列。
+  const start = Math.max(0, buf.length - 400);
+  for (let row = start; row < buf.length; row += 1) {
+    const line = buf.getLine(row);
+    if (!line) continue;
+    let lineEnd = 0;
+    for (let col = term.cols - 1; col >= maxCols; col -= 1) {
+      const cell = reusableCell ? line.getCell(col, reusableCell) : line.getCell(col);
+      if (!cell) continue;
+      const width = cell.getWidth();
+      if (width === 0) continue;
+      const ch = cell.getChars();
+      const visible = (ch !== "" && ch !== " ")
+        || (typeof cell.isBgDefault === "function" && !cell.isBgDefault())
+        || (typeof cell.isInverse === "function" && cell.isInverse());
+      if (visible) {
+        lineEnd = col + width;
+        break;
+      }
+    }
+    if (lineEnd > maxCols) maxCols = lineEnd;
+    if (maxCols >= term.cols) break;
+  }
+  const paddedCols = Math.min(term.cols, maxCols + 3);
+  const contentWidth = Math.ceil(paddedCols * cw);
+  const finalWidth = Math.max(minWidth, contentWidth);
+  screenStage.style.width = `${finalWidth}px`;
+  const maxScrollLeft = Math.max(0, screen.scrollWidth - screen.clientWidth);
+  if (screen.scrollLeft > maxScrollLeft) {
+    screen.scrollLeft = maxScrollLeft;
+  }
+}
+
+function updateJumpBottomButton() {
+  if (!jumpBottom) return;
+  jumpBottom.hidden = stickToBottom;
+}
+
+function syncStickToBottom() {
+  if (readerMode && readerText) {
+    const gap = readerText.scrollHeight - readerText.scrollTop - readerText.clientHeight;
+    stickToBottom = gap <= 16;
+    updateJumpBottomButton();
+    return;
+  }
+  if (!term) return;
+  const buf = term.buffer && term.buffer.active;
+  const termAtBottom = !buf || buf.viewportY >= buf.baseY;
+  const screenGap = screen.scrollHeight - screen.scrollTop - screen.clientHeight;
+  const screenAtBottom = screenGap <= 8;
+  stickToBottom = termAtBottom && screenAtBottom;
+  updateJumpBottomButton();
+}
+
+function scrollTerminalByPixels(deltaY, state) {
+  if (!term || !deltaY) return false;
+  let remaining = deltaY;
+  let moved = false;
+
+  // deltaY < 0: 手指向下滑，想看更上面的旧输出（先滚 #screen 到顶，再滚 xterm scrollback 往上）
+  // deltaY > 0: 手指向上滑，想看更下面的新输出（先滚 xterm scrollback 往下，再滚 #screen 到底）
+  const maxScreenTop = Math.max(0, screen.scrollHeight - screen.clientHeight);
+
+  if (remaining < 0 && screen.scrollTop > 0) {
+    const nextTop = Math.max(0, screen.scrollTop + remaining);
+    const consumed = nextTop - screen.scrollTop;
+    if (consumed !== 0) {
+      screen.scrollTop = nextTop;
+      remaining -= consumed;
+      moved = true;
+    }
+  }
+
+  if (remaining !== 0) {
+    const buf = term.buffer && term.buffer.active;
+    const canScrollTerm =
+      buf && ((remaining < 0 && buf.viewportY > 0) || (remaining > 0 && buf.viewportY < buf.baseY));
+    if (canScrollTerm) {
+      const ch = cellHeightPx();
+      state.carryPx += remaining;
+      const lines = state.carryPx > 0 ? Math.floor(state.carryPx / ch) : Math.ceil(state.carryPx / ch);
+      if (lines !== 0) {
+        const beforeY = buf.viewportY;
+        term.scrollLines(lines);
+        const actualLines = buf.viewportY - beforeY;
+        state.carryPx -= actualLines * ch;
+        if (actualLines !== 0) {
+          moved = true;
+          remaining = 0;
+        }
+      } else {
+        moved = true;
+        remaining = 0;
+      }
+    } else {
+      state.carryPx = 0;
+    }
+  }
+
+  if (remaining > 0 && screen.scrollTop < maxScreenTop) {
+    const nextTop = Math.min(maxScreenTop, screen.scrollTop + remaining);
+    if (nextTop !== screen.scrollTop) {
+      screen.scrollTop = nextTop;
+      moved = true;
+    }
+  }
+
+  syncStickToBottom();
+  return moved;
+}
+
+function installTouchScroll() {
+  let startX = 0;
+  let startY = 0;
+  let lastY = 0;
+  let lastTime = 0;
+  let velocity = 0;
+  let axis = null; // null | "x" | "y"
+  let moved = false;
+  const scrollState = { carryPx: 0 };
+
+  function stopMomentum() {
+    if (touchMomentumFrame) {
+      cancelAnimationFrame(touchMomentumFrame);
+      touchMomentumFrame = 0;
+    }
+  }
+
+  screen.addEventListener("touchstart", (event) => {
+    stopMomentum();
+    if (event.touches.length !== 1) {
+      axis = null;
+      return;
+    }
+    const touch = event.touches[0];
+    startX = touch.clientX;
+    startY = touch.clientY;
+    lastY = touch.clientY;
+    lastTime = performance.now();
+    velocity = 0;
+    axis = null;
+    moved = false;
+    scrollState.carryPx = 0;
+  }, { passive: true });
+
+  screen.addEventListener("touchmove", (event) => {
+    if (event.touches.length !== 1) return;
+    const touch = event.touches[0];
+    const totalDx = touch.clientX - startX;
+    const totalDy = touch.clientY - startY;
+    if (!moved && (Math.abs(totalDx) > 8 || Math.abs(totalDy) > 8)) {
+      moved = true;
+    }
+    if (axis === null && (Math.abs(totalDx) > 6 || Math.abs(totalDy) > 6)) {
+      axis = Math.abs(totalDy) >= Math.abs(totalDx) ? "y" : "x";
+    }
+    if (axis !== "y") return;
+    event.preventDefault();
+    const now = performance.now();
+    const stepDeltaY = lastY - touch.clientY;
+    const dt = Math.max(1, now - lastTime);
+    velocity = velocity * 0.4 + (stepDeltaY / dt) * 0.6;
+    lastY = touch.clientY;
+    lastTime = now;
+    scrollTerminalByPixels(stepDeltaY, scrollState);
+  }, { passive: false });
+
+  screen.addEventListener("touchend", () => {
+    if (!moved) {
+      // 纯轻点（非滑动）才聚焦弹起软键盘，且不把已经翻上去的历史画面弹回底部。
+      term.focus();
+      return;
+    }
+    if (axis !== "y") return;
+    let v = velocity;
+    if (Math.abs(v) < 0.08) return;
+    let prev = performance.now();
+    const step = (now) => {
+      const dt = Math.min(32, Math.max(1, now - prev));
+      prev = now;
+      const movedFrame = scrollTerminalByPixels(v * dt, scrollState);
+      v *= Math.pow(0.92, dt / 16);
+      if (movedFrame && Math.abs(v) >= 0.04) {
+        touchMomentumFrame = requestAnimationFrame(step);
+      } else {
+        touchMomentumFrame = 0;
+      }
+    };
+    touchMomentumFrame = requestAnimationFrame(step);
+  }, { passive: true });
+
+  screen.addEventListener("touchcancel", () => {
+    stopMomentum();
+    axis = null;
+  }, { passive: true });
+}
+
+function revealCursor() {
+  stickToBottom = true;
+  updateJumpBottomButton();
+  if (readerMode && readerText) {
+    readerText.scrollTop = readerText.scrollHeight;
+    requestAnimationFrame(() => {
+      if (readerMode && stickToBottom && readerText) {
+        readerText.scrollTop = readerText.scrollHeight;
+        updateJumpBottomButton();
+      }
+    });
+    return;
+  }
+  if (!term || typeof term.scrollToBottom !== "function") return;
+  term.scrollToBottom();
+  screen.scrollTop = screen.scrollHeight;
+  requestAnimationFrame(() => {
+    if (!term || !stickToBottom) return;
+    term.scrollToBottom();
+    screen.scrollTop = screen.scrollHeight;
+    updateJumpBottomButton();
+  });
+}
+
+function extractTerminalText() {
+  if (!term || !term.buffer || !term.buffer.active) {
+    return lastSnapshotText || "";
+  }
+  const buf = term.buffer.active;
+  const lines = [];
+  for (let idx = 0; idx < buf.length; idx += 1) {
+    const line = buf.getLine(idx);
+    if (!line) continue;
+    const content = line.translateToString(true);
+    if (line.isWrapped && lines.length > 0) {
+      lines[lines.length - 1] += content;
+    } else {
+      lines.push(content);
+    }
+  }
+  while (lines.length > 0 && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+  return lines.join("\n");
+}
+
+function renderReaderNow() {
+  if (!readerMode || !readerText) return;
+  const text = extractTerminalText();
+  const prevTop = readerText.scrollTop;
+  const wasAtBottom = stickToBottom;
+  if (readerText.textContent !== text) {
+    readerText.textContent = text || "（当前暂无可见输出）";
+  }
+  const lineCount = text ? text.split("\n").length : 0;
+  if (readerInfo) {
+    readerInfo.textContent = `竖屏阅读 · ${lineCount} 行（可长按选中复制）`;
+  }
+  if (wasAtBottom) {
+    readerText.scrollTop = readerText.scrollHeight;
+  } else {
+    readerText.scrollTop = prevTop;
+  }
+  syncStickToBottom();
+}
+
+function scheduleReaderUpdate() {
+  if (!readerMode) return;
+  if (readerTimer) return;
+  readerTimer = setTimeout(() => {
+    readerTimer = null;
+    renderReaderNow();
+  }, 220);
+}
+
+function setReaderMode(enabled) {
+  readerMode = Boolean(enabled);
+  if (screen) screen.hidden = readerMode;
+  if (readerView) readerView.hidden = !readerMode;
+  if (toggleReaderButton) {
+    toggleReaderButton.classList.toggle("on", readerMode);
+    toggleReaderButton.setAttribute("aria-pressed", readerMode ? "true" : "false");
+    toggleReaderButton.textContent = readerMode ? "终端" : "阅读";
+  }
+  if (readerMode) {
+    stickToBottom = true;
+    renderReaderNow();
+  } else {
+    if (readerTimer) {
+      clearTimeout(readerTimer);
+      readerTimer = null;
+    }
+    if (term) {
+      if (stickToBottom) revealCursor();
+      else syncStickToBottom();
+    }
+  }
+}
+
+function autoResizePrompt() {
+  if (!promptInput) return;
+  promptInput.style.height = "auto";
+  const next = Math.min(112, Math.max(38, promptInput.scrollHeight));
+  promptInput.style.height = `${next}px`;
+}
+
+function submitPrompt(withEnter) {
+  if (!promptInput) return;
+  const raw = promptInput.value.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  if (!raw) {
+    if (withEnter) {
+      enqueue("\r");
+      revealCursor();
+    }
+    return;
+  }
+  const hasNewline = raw.includes("\n");
+  const payload = hasNewline && remoteBracketedPaste
+    ? `\u001b[200~${raw}\u001b[201~`
+    : raw;
+  promptInput.value = "";
+  autoResizePrompt();
+  if (withEnter) {
+    if (hasNewline) {
+      enqueue(payload);
+      // 多行文本粘贴完稍等 50ms 再发回车，避免 Claude/agy 等 TUI 将回车吞进粘贴块。
+      setTimeout(() => {
+        enqueue("\r");
+        revealCursor();
+      }, 50);
+    } else {
+      enqueue(`${payload}\r`);
+      revealCursor();
+    }
+  } else {
+    enqueue(payload);
+    revealCursor();
+  }
+}
+
+async function copyTextToClipboard(text) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (_error) {
+      // HTTP 环境下回退到 execCommand。
+    }
+  }
+  const box = document.createElement("textarea");
+  box.value = text;
+  box.setAttribute("readonly", "");
+  box.style.position = "fixed";
+  box.style.top = "-9999px";
+  document.body.appendChild(box);
+  box.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch (_error) {
+    ok = false;
+  }
+  box.remove();
+  return ok;
+}
+
+function pinVisibleArea() {
+  const app = document.querySelector("#app");
+  if (!app) return;
+  const narrow = drawerQuery.matches || window.matchMedia("(pointer: coarse)").matches;
+  if (!narrow || app.style.display === "none") {
+    app.style.position = "";
+    app.style.top = "";
+    app.style.left = "";
+    app.style.right = "";
+    app.style.height = "";
+    app.style.width = "";
+    return;
+  }
+  const viewport = window.visualViewport;
+  const height = viewport ? viewport.height : window.innerHeight;
+  const offset = viewport ? viewport.offsetTop : 0;
+  app.style.position = "fixed";
+  app.style.left = "0";
+  app.style.right = "0";
+  app.style.width = "100%";
+  app.style.top = `${Math.max(0, offset)}px`;
+  app.style.height = `${Math.max(120, Math.round(height))}px`;
+  if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
+  if (term) {
+    if (!remoteSizeSynced && !manualSizeOverride) fitRows();
+    syncStageWidth();
+    if (stickToBottom) revealCursor();
+  }
+}
+
+function applyRemoteSize(cols, rows) {
+  if (!term) return;
+  const safeCols = Math.max(20, Math.min(400, Number(cols) || term.cols));
+  const safeRows = Math.max(5, Math.min(200, Number(rows) || term.rows));
+  remoteSizeSynced = true;
+  if (manualSizeOverride) return;
+  if (term.cols !== safeCols || term.rows !== safeRows) {
+    term.resize(safeCols, safeRows);
+  }
+  document.querySelector("#cols").value = String(safeCols);
+  document.querySelector("#rows").value = String(safeRows);
+  syncStageWidth();
+}
+
+function fitRows() {
+  if (remoteSizeSynced || manualSizeOverride) return;
+  const cell = term._core && term._core._renderService && term._core._renderService.dimensions.css.cell;
+  if (!cell || !cell.height) return;
+  const rows = Math.max(10, Math.min(200, Math.floor(screen.clientHeight / cell.height)));
+  if (rows !== term.rows) term.resize(term.cols, rows);
+  document.querySelector("#rows").value = String(term.rows);
+}
+
+function encodeKey(event) {
+  if (event.metaKey || event.isComposing || event.key === "Process") return null;
+  const key = event.key;
+  if (event.ctrlKey && !event.altKey && key.length === 1) {
+    const letter = key.toLowerCase();
+    if (letter >= "a" && letter <= "z") {
+      return String.fromCharCode(letter.charCodeAt(0) - 96);
+    }
+  }
+  if (event.altKey && !event.ctrlKey && key.length === 1) return `\u001b${key}`;
+  if (event.ctrlKey || event.altKey) return null;
+  if (key === "Enter") return "\r";
+  if (key === "Backspace") return "\u007f";
+  if (key === "Tab") return event.shiftKey ? "\u001b[Z" : "\t";
+  if (key === "Escape") return "\u001b";
+  if (key === "ArrowUp") return "\u001b[A";
+  if (key === "ArrowDown") return "\u001b[B";
+  if (key === "ArrowRight") return "\u001b[C";
+  if (key === "ArrowLeft") return "\u001b[D";
+  if (key === "Home") return "\u001b[H";
+  if (key === "End") return "\u001b[F";
+  if (key === "Delete") return "\u001b[3~";
+  if (key === "PageUp") return "\u001b[5~";
+  if (key === "PageDown") return "\u001b[6~";
+  if (key.length === 1) return key;
+  return null;
+}
+
+async function selectPane(tabId, paneId) {
+  currentTab = tabId;
+  currentPane = paneId;
+  generation += 1;
+  const gen = generation;
+  closeActiveSocket();
+  remoteSizeSynced = false;
+  manualSizeOverride = false;
+  remoteBracketedPaste = false;
+  lastSnapshotText = null;
+  ensureTerminal();
+  highlight();
+  if (drawerQuery.matches) setDrawer(false);
+  setStatus("正在连接终端…");
+  await afterTurn(async () => {
+    if (gen !== generation) return;
+    cursor = null;
+    streamId = null;
+    term.reset();
+  });
+  if (gen !== generation) return;
+  term.focus();
+  if (wsSupported && typeof WebSocket === "function") {
+    connectWebSocket(gen, 0);
+  } else {
+    await startPollingFallback(gen);
+  }
+}
+
+function wsUrlForCurrentPane() {
+  const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  const params = new URLSearchParams();
+  if (currentPane) params.set("pane_id", currentPane);
+  params.set("history_lines", "500");
+  return `${protocol}//${location.host}${endpoint(`/api/v1/tabs/${encodeURIComponent(currentTab)}/ws`)}?${params}`;
+}
+
+function connectWebSocket(gen, attempt) {
+  if (gen !== generation || !currentTab) return;
+  closeActiveSocket();
+  let receivedSnapshot = false;
+  let sock;
+  try {
+    sock = new WebSocket(wsUrlForCurrentPane());
+  } catch (_error) {
+    wsSupported = false;
+    startPollingFallback(gen);
+    return;
+  }
+  activeSocket = sock;
+  sock.onopen = () => {
+    if (gen !== generation || activeSocket !== sock) return;
+    setStatus("已建立实时通道，正在同步画面…");
+  };
+  sock.onmessage = (event) => {
+    if (gen !== generation || activeSocket !== sock) return;
+    let msg;
+    try {
+      msg = JSON.parse(event.data);
+    } catch (_error) {
+      return;
+    }
+    if (msg.type === "snapshot") {
+      receivedSnapshot = true;
+      attempt = 0;
+      afterTurn(async () => {
+        if (gen !== generation) return;
+        remoteBracketedPaste = Boolean(msg.bracketed_paste);
+        lastSnapshotText = typeof msg.text === "string" ? msg.text : null;
+        applyRemoteSize(msg.cols, msg.rows);
+        term.reset();
+        if (msg.ansi) {
+          await new Promise((resolve) => term.write(msg.ansi, resolve));
+        }
+        syncStageWidth();
+        streamId = msg.stream_id;
+        cursor = msg.cursor;
+        if (readerMode) renderReaderNow();
+        else if (stickToBottom) revealCursor();
+        setStatus(`已连接 ${currentTab.slice(0, 8)} · ${term.cols}×${term.rows} · 实时推送`);
+      });
+      return;
+    }
+    if (msg.type === "output") {
+      afterTurn(async () => {
+        if (gen !== generation) return;
+        if (msg.data) {
+          await new Promise((resolve) => term.write(msg.data, resolve));
+          syncStageWidth();
+          if (readerMode) scheduleReaderUpdate();
+          else if (stickToBottom) revealCursor();
+        }
+        streamId = msg.stream_id;
+        cursor = msg.cursor;
+      });
+      return;
+    }
+    if (msg.type === "resize") {
+      afterTurn(async () => {
+        if (gen !== generation) return;
+        applyRemoteSize(msg.cols, msg.rows);
+        setStatus(`已连接 ${currentTab.slice(0, 8)} · ${term.cols}×${term.rows} · 实时推送`);
+      });
+      return;
+    }
+    if (msg.type === "closed") {
+      setStatus(msg.reason || "终端会话已结束");
+      return;
+    }
+    if (msg.type === "error") {
+      setStatus(`错误：${msg.error || msg.code || "未知错误"}`);
+    }
+  };
+  sock.onerror = () => {
+    // 关闭事件里统一处理重连或降级。
+  };
+  sock.onclose = async () => {
+    if (activeSocket === sock) activeSocket = null;
+    if (gen !== generation) return;
+    let waitingForReady = false;
+    if (!receivedSnapshot) {
+      // 探测是会话尚未就绪、登录失效，还是正在连旧版无 WS/snapshot 的 LiteTerm。
+      try {
+        const probeParams = new URLSearchParams();
+        if (currentPane) probeParams.set("pane_id", currentPane);
+        probeParams.set("history_lines", "1");
+        await api(`/api/v1/tabs/${encodeURIComponent(currentTab)}/snapshot?${probeParams}`);
+      } catch (error) {
+        if (gen !== generation) return;
+        if (error.status === 401) return;
+        if (error.status === 404 && String(error.message).includes("endpoint not found")) {
+          wsSupported = false;
+          setStatus("后端未开启 WebSocket，已自动降级为轮询模式");
+          startPollingFallback(gen);
+          return;
+        }
+        if (error.status === 403) {
+          wsSupported = false;
+          setStatus("代理未开放 WebSocket，已自动降级为轮询模式");
+          startPollingFallback(gen);
+          return;
+        }
+        if (error.status === 404) {
+          // 新建 SSH/本地标签尚未建立完输出流，属于正常启动等待。
+          waitingForReady = true;
+        }
+      }
+    }
+    const delay = waitingForReady
+      ? Math.min(1500, 400 + attempt * 200)
+      : Math.min(5000, 800 * Math.pow(1.6, Math.min(attempt, 5)));
+    setStatus(
+      waitingForReady
+        ? "终端正在建立连接，等待输出就绪…"
+        : `连接已断开，${(delay / 1000).toFixed(1)} 秒后自动重连…`,
+    );
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connectWebSocket(gen, attempt + 1);
+    }, delay);
+  };
+}
+
+async function startPollingFallback(gen) {
+  if (gen !== generation) return;
+  try {
+    await catchUp(gen);
+  } catch (error) {
+    if (gen !== generation) return;
+    setStatus(error.status === 404 ? "终端还在启动，继续等待输出…" : error.message);
+  }
+  if (gen !== generation) return;
+  fitRows();
+  term.focus();
+  loop(gen);
+}
+
+function highlight() {
+  for (const button of tabList.querySelectorAll("button[data-tab]")) {
+    const sameTab = button.dataset.tab === currentTab;
+    const samePane = button.dataset.pane === (currentPane || "");
+    const on = sameTab && (button.classList.contains("tab-title") || samePane);
+    button.classList.toggle("on", on);
+  }
+  updateDrawerButton();
+}
+
+function paneList(tab) {
+  if (Array.isArray(tab.panes) && tab.panes.length) return tab.panes;
+  return [{ id: tab.active_pane_id || "", active: true }];
+}
+
+function renderTabs(tabs) {
+  knownTabs = tabs;
+  tabList.replaceChildren();
+  for (const tab of tabs) {
+    const panes = paneList(tab);
+    const activePane = panes.find((pane) => pane.active) || panes[0];
+    const block = document.createElement("div");
+    block.className = "tab-block";
+    const head = document.createElement("div");
+    head.className = "tab-head";
+    const title = document.createElement("button");
+    title.type = "button";
+    title.className = "tab-title";
+    title.dataset.tab = tab.id;
+    title.dataset.pane = activePane.id || "";
+    title.textContent = `${tab.label || tab.id} · ${tab.type || "local"}`;
+    title.addEventListener("click", () => {
+      selectPane(tab.id, activePane.id || null).catch((error) => setStatus(error.message));
+    });
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "tab-close";
+    close.textContent = "关闭";
+    close.addEventListener("click", () => {
+      closeTab(tab).catch((error) => setStatus(error.message));
+    });
+    head.append(title, close);
+    block.append(head);
+    if (panes.length > 1) {
+      for (const pane of panes) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.dataset.tab = tab.id;
+        button.dataset.pane = pane.id || "";
+        button.textContent = pane.active ? "当前分屏" : "分屏";
+        button.addEventListener("click", () => {
+          selectPane(tab.id, pane.id || null).catch((error) => setStatus(error.message));
+        });
+        block.append(button);
+      }
+    }
+    tabList.append(block);
+  }
+  highlight();
+}
+
+async function closeTab(tab) {
+  const label = tab.label || tab.id;
+  const accepted = window.confirm(`关闭标签「${label}」？桌面 LiteTerm 里这个标签和其中的分屏会一起结束。`);
+  if (!accepted) return;
+  await api(`/api/v1/tabs/${encodeURIComponent(tab.id)}`, { method: "DELETE" });
+  if (currentTab === tab.id) {
+    generation += 1;
+    closeActiveSocket();
+    currentTab = null;
+    currentPane = null;
+    if (term) term.reset();
+  }
+  await refreshTabs();
+  setStatus(`已关闭 ${label}`);
+}
+
+function renderSaved() {
+  const saved = document.querySelector("#saved-ssh");
+  const query = document.querySelector("#saved-filter").value.trim().toLowerCase();
+  saved.replaceChildren();
+  let shown = 0;
+  for (const group of savedGroups) {
+    const hosts = group.hosts.filter((host) => {
+      const text = `${host.label} ${host.user} ${host.host} ${host.port} ${group.label}`.toLowerCase();
+      return !query || text.includes(query);
+    });
+    if (!hosts.length) continue;
+    const open = Boolean(query) || expandedGroups.has(group.id);
+    const header = document.createElement("button");
+    header.type = "button";
+    header.className = "saved-group";
+    header.setAttribute("aria-expanded", open ? "true" : "false");
+    const mark = document.createElement("span");
+    mark.className = "chevron";
+    mark.textContent = open ? "▾" : "▸";
+    const name = document.createElement("span");
+    name.className = "saved-name";
+    name.textContent = group.label;
+    const count = document.createElement("span");
+    count.className = "saved-count";
+    count.textContent = String(hosts.length);
+    header.append(mark, name, count);
+    header.addEventListener("click", () => {
+      if (query) return;
+      if (expandedGroups.has(group.id)) expandedGroups.delete(group.id);
+      else expandedGroups.add(group.id);
+      renderSaved();
+    });
+    const list = document.createElement("div");
+    list.className = "saved-hosts";
+    list.hidden = !open;
+    for (const host of hosts) {
+      const button = document.createElement("button");
+      button.type = "button";
+      const suffix = host.proxy_jump ? " · 跳板未支持" : "";
+      button.textContent = `${host.label}  ${host.user}@${host.host}:${host.port}${suffix}`;
+      button.title = button.textContent;
+      button.addEventListener("click", () => {
+        openSaved(group.id, host).catch((error) => setStatus(error.message));
+      });
+      list.append(button);
+      shown += 1;
+    }
+    saved.append(header, list);
+  }
+  if (!shown) {
+    const empty = document.createElement("div");
+    empty.className = "saved-empty";
+    empty.textContent = savedGroups.length ? "没有匹配的书签" : "没有已保存的 SSH";
+    saved.append(empty);
+  }
+}
+
+async function loadSaved() {
+  const payload = await api("/api/v1/saved-ssh");
+  savedGroups = payload.groups || [];
+  renderSaved();
+}
+
+async function openSaved(groupId, host) {
+  setStatus(`正在打开 ${host.label}…`);
+  try {
+    const opened = await api("/api/v1/saved-ssh/open", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ group: groupId, host: host.id }),
+    });
+    await refreshTabs();
+    await selectOpened(opened.id);
+  } catch (error) {
+    if (String(error.message).includes("密码")) {
+      document.querySelector("#ssh-form").hidden = false;
+      document.querySelector("#ssh-host").value = host.host;
+      document.querySelector("#ssh-user").value = host.user;
+      document.querySelector("#ssh-port").value = String(host.port);
+      document.querySelector("#ssh-error").textContent = "这本书签没有已保存的密码，请填写后连接";
+    }
+    setStatus(error.message);
+  }
+}
+
+async function selectOpened(tabId) {
+  const tab = knownTabs.find((item) => item.id === tabId);
+  if (!tab) {
+    setStatus("标签已创建，列表里还没有它");
+    return;
+  }
+  const pane = paneList(tab).find((item) => item.active) || paneList(tab)[0];
+  await selectPane(tab.id, pane ? pane.id : null);
+}
+
+async function refreshTabs() {
+  const tabs = await api("/api/v1/tabs");
+  renderTabs(tabs);
+  const stillExists = currentTab && tabs.some((item) => item.id === currentTab);
+  if (currentTab && !stillExists) {
+    generation += 1;
+    closeActiveSocket();
+    currentTab = null;
+    currentPane = null;
+    if (term) term.reset();
+  }
+  if (!currentTab && tabs.length) {
+    const first = tabs[0];
+    const pane = (first.panes || []).find((item) => item.active) || (first.panes || [])[0];
+    await selectPane(first.id, pane ? pane.id : first.active_pane_id || null);
+  }
+}
+
+function afterTurn(job) {
+  const run = turn.then(job, job);
+  turn = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+async function catchUp(gen) {
+  return afterTurn(async () => {
+    if (!currentTab || gen !== generation) return;
+    for (let step = 0; step < 24; step += 1) {
+      if (gen !== generation) return;
+      const params = new URLSearchParams();
+      params.set("raw", "true");
+      params.set("limit", "262144");
+      if (currentPane) params.set("pane_id", currentPane);
+      if (cursor !== null) params.set("cursor", String(cursor));
+      if (streamId !== null) params.set("stream_id", String(streamId));
+      const body = await api(`/api/v1/tabs/${encodeURIComponent(currentTab)}/read?${params}`);
+      if (gen !== generation) return;
+      const switched = streamId !== null && body.stream_id !== streamId;
+      const fellBehind = cursor !== null && body.truncated;
+      if (switched || fellBehind) term.reset();
+      if (body.data) {
+        await new Promise((resolve) => term.write(body.data, resolve));
+        syncStageWidth();
+        if (readerMode) scheduleReaderUpdate();
+        else if (stickToBottom) revealCursor();
+      }
+      if (gen !== generation) return;
+      cursor = body.cursor;
+      streamId = body.stream_id;
+      const bytes = new TextEncoder().encode(body.data || "").length;
+      if (bytes < 200000) break;
+    }
+    if (gen === generation) setStatus(`已连接 ${currentTab.slice(0, 8)} · 实时跟随`);
+  });
+}
+
+async function loop(gen) {
+  while (gen === generation) {
+    await sleep(document.hidden ? 1200 : 300);
+    if (gen !== generation) return;
+    try {
+      await catchUp(gen);
+    } catch (error) {
+      if (gen !== generation) return;
+      setStatus(error.status === 404 ? "终端还在启动，继续等待输出…" : error.message);
+      await sleep(error.status === 404 ? 400 : 1000);
+    }
+  }
+}
+
+function enqueue(data) {
+  pending += data;
+  if (!flushTimer) flushTimer = setTimeout(flush, 40);
+}
+
+async function flush() {
+  flushTimer = null;
+  if (!pending || !currentTab) return;
+  const data = pending;
+  pending = "";
+  if (activeSocket && activeSocket.readyState === WebSocket.OPEN) {
+    try {
+      activeSocket.send(JSON.stringify({ type: "write", data }));
+      return;
+    } catch (_error) {
+      // 发送异常时回退 HTTP /write。
+    }
+  }
+  const params = new URLSearchParams();
+  if (currentPane) params.set("pane_id", currentPane);
+  try {
+    await api(`/api/v1/tabs/${encodeURIComponent(currentTab)}/write?${params}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ data }),
+    });
+  } catch (error) {
+    if (error.status !== 401) setStatus(`写入失败：${error.message}`);
+  }
+}
+
+const REPEATABLE_KEYS = new Set(["↑", "↓", "←", "→"]);
+
+for (const [label, data] of KEYS) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.tabIndex = -1;
+  button.textContent = label;
+  const repeatable = REPEATABLE_KEYS.has(label);
+  let repeatDelay = null;
+  let repeatInterval = null;
+  let lastTouchAt = 0;
+
+  const stopRepeat = () => {
+    if (repeatDelay) {
+      clearTimeout(repeatDelay);
+      repeatDelay = null;
+    }
+    if (repeatInterval) {
+      clearInterval(repeatInterval);
+      repeatInterval = null;
+    }
+    button.classList.remove("pressed");
+  };
+
+  const triggerKey = () => {
+    enqueue(data);
+    revealCursor();
+  };
+
+  // 阻止浏览器默认聚焦转移，确保手机软键盘不会在点击虚拟按键时收起。
+  button.addEventListener("touchstart", (event) => {
+    event.preventDefault();
+    lastTouchAt = performance.now();
+    stopRepeat();
+    button.classList.add("pressed");
+    triggerKey();
+    if (repeatable) {
+      repeatDelay = setTimeout(() => {
+        repeatInterval = setInterval(triggerKey, 70);
+      }, 350);
+    }
+  }, { passive: false });
+
+  button.addEventListener("touchend", (event) => {
+    event.preventDefault();
+    stopRepeat();
+  }, { passive: false });
+
+  button.addEventListener("touchcancel", stopRepeat, { passive: true });
+
+  button.addEventListener("mousedown", (event) => {
+    event.preventDefault();
+    if (performance.now() - lastTouchAt < 500) return;
+    stopRepeat();
+    button.classList.add("pressed");
+    triggerKey();
+    if (repeatable) {
+      repeatDelay = setTimeout(() => {
+        repeatInterval = setInterval(triggerKey, 70);
+      }, 350);
+    }
+  });
+
+  button.addEventListener("mouseup", stopRepeat);
+  button.addEventListener("mouseleave", stopRepeat);
+  button.addEventListener("click", (event) => {
+    // 触摸和鼠标已在 touchstart/mousedown 发送，仅保留键盘回车辅助点击路径。
+    if (event.detail !== 0 || performance.now() - lastTouchAt < 500) return;
+    triggerKey();
+  });
+
+  keys.appendChild(button);
+}
+
+document.querySelector("#open-local").addEventListener("click", () => {
+  setStatus("正在打开本地终端…");
+  api("/api/v1/tabs/local", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+  }).then(async (opened) => {
+    await refreshTabs();
+    await selectOpened(opened.id);
+  }).catch((error) => setStatus(error.message));
+});
+
+document.querySelector("#open-ssh").addEventListener("click", () => {
+  document.querySelector("#ssh-form").hidden = false;
+  document.querySelector("#ssh-host").focus();
+});
+
+document.querySelector("#saved-filter").addEventListener("input", renderSaved);
+
+document.querySelector("#open-drawer").addEventListener("click", () => {
+  setDrawer(!document.body.classList.contains("drawer-open"));
+});
+document.querySelector("#close-drawer").addEventListener("click", () => setDrawer(false));
+document.querySelector("#drawer-backdrop").addEventListener("click", () => setDrawer(false));
+drawerQuery.addEventListener("change", () => setDrawer(false));
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && document.body.classList.contains("drawer-open")) setDrawer(false);
+});
+
+document.querySelector("#ssh-cancel").addEventListener("click", () => {
+  document.querySelector("#ssh-form").hidden = true;
+  document.querySelector("#ssh-error").textContent = "";
+});
+
+document.querySelector("#ssh-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const error = document.querySelector("#ssh-error");
+  error.textContent = "";
+  const body = {
+    host: document.querySelector("#ssh-host").value.trim(),
+    user: document.querySelector("#ssh-user").value.trim(),
+    port: Number(document.querySelector("#ssh-port").value) || 22,
+  };
+  const password = document.querySelector("#ssh-password").value;
+  if (password) body.password = password;
+  setStatus("正在打开 SSH 标签…");
+  api("/api/v1/tabs/ssh", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }).then(async (opened) => {
+    document.querySelector("#ssh-password").value = "";
+    document.querySelector("#ssh-form").hidden = true;
+    await refreshTabs();
+    await selectOpened(opened.id);
+  }).catch((sshError) => {
+    error.textContent = sshError.message;
+    setStatus(sshError.message);
+  });
+});
+
+document.querySelector("#close-current").addEventListener("click", () => {
+  const tab = knownTabs.find((item) => item.id === currentTab);
+  if (!tab) {
+    setStatus("没有正在查看的标签");
+    return;
+  }
+  closeTab(tab).catch((error) => setStatus(error.message));
+});
+
+document.querySelector("#resize").addEventListener("click", () => {
+  ensureTerminal();
+  manualSizeOverride = true;
+  const cols = Number(document.querySelector("#cols").value) || 200;
+  const rows = Number(document.querySelector("#rows").value) || 50;
+  term.resize(cols, rows);
+});
+
+window.addEventListener("resize", pinVisibleArea);
+if (window.visualViewport) {
+  window.visualViewport.addEventListener("resize", pinVisibleArea);
+  window.visualViewport.addEventListener("scroll", pinVisibleArea);
+}
+
+if (jumpBottom) {
+  jumpBottom.addEventListener("click", () => {
+    revealCursor();
+  });
+}
+
+if (toggleReaderButton) {
+  toggleReaderButton.addEventListener("click", () => {
+    setReaderMode(!readerMode);
+  });
+}
+
+if (toggleToolsButton && toolsBar) {
+  const setToolsOpen = (open) => {
+    toolsBar.hidden = !open;
+    toggleToolsButton.classList.toggle("on", open);
+    toggleToolsButton.setAttribute("aria-expanded", open ? "true" : "false");
+    pinVisibleArea();
+  };
+  // 桌面大屏默认展开尺寸工具，手机小屏默认收起省空间。
+  setToolsOpen(!drawerQuery.matches);
+  toggleToolsButton.addEventListener("click", () => {
+    setToolsOpen(toolsBar.hidden);
+  });
+}
+
+if (readerText) {
+  readerText.addEventListener("scroll", () => {
+    if (readerMode) syncStickToBottom();
+  });
+}
+
+const readerCopyButton = document.querySelector("#reader-copy");
+if (readerCopyButton) {
+  readerCopyButton.addEventListener("click", async () => {
+    const text = extractTerminalText();
+    if (!text) {
+      setStatus("当前没有可复制的内容");
+      return;
+    }
+    const ok = await copyTextToClipboard(text);
+    setStatus(ok ? "已复制全部文本到剪贴板" : "复制失败，请长按正文手动选择复制");
+  });
+}
+
+const readerRefreshButton = document.querySelector("#reader-refresh");
+if (readerRefreshButton) {
+  readerRefreshButton.addEventListener("click", () => {
+    if (activeSocket && activeSocket.readyState === WebSocket.OPEN) {
+      activeSocket.send(JSON.stringify({ type: "resync", history_lines: 800 }));
+    } else {
+      renderReaderNow();
+    }
+  });
+}
+
+if (promptInput) {
+  promptInput.addEventListener("input", autoResizePrompt);
+  promptInput.addEventListener("keydown", (event) => {
+    if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+      event.preventDefault();
+      submitPrompt(true);
+    }
+  });
+}
+
+if (promptSend) {
+  promptSend.addEventListener("click", () => submitPrompt(true));
+}
+
+if (promptPaste) {
+  promptPaste.addEventListener("click", () => submitPrompt(false));
+}
+
+document.querySelector("#resync").addEventListener("click", () => {
+  if (!currentTab) return;
+  manualSizeOverride = false;
+  if (activeSocket && activeSocket.readyState === WebSocket.OPEN) {
+    activeSocket.send(JSON.stringify({ type: "resync", history_lines: 500 }));
+    return;
+  }
+  selectPane(currentTab, currentPane).catch((error) => setStatus(error.message));
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden || appView.style.display === "none") return;
+  refreshTabs().catch((error) => {
+    if (error.status !== 401) setStatus(error.message);
+  });
+  if (!currentTab) return;
+  if (activeSocket && activeSocket.readyState === WebSocket.OPEN) {
+    activeSocket.send(JSON.stringify({ type: "resync", history_lines: 500 }));
+  } else if (wsSupported && !activeSocket) {
+    connectWebSocket(generation, 0);
+  }
+});
+
+window.addEventListener("online", () => {
+  if (!currentTab || appView.style.display === "none") return;
+  if (wsSupported && (!activeSocket || activeSocket.readyState !== WebSocket.OPEN)) {
+    connectWebSocket(generation, 0);
+  }
+});
+
+const passwordInput = document.querySelector("#password");
+const togglePasswordButton = document.querySelector("#toggle-password");
+const totpRow = document.querySelector("#totp-row");
+const totpInput = document.querySelector("#totp");
+const loginHint = document.querySelector("#login-hint");
+const logoutButton = document.querySelector("#logout-btn");
+const logoutAllButton = document.querySelector("#logout-all");
+let totpRequired = false;
+
+async function refreshAuthConfig() {
+  try {
+    const cfg = await api("/auth-config");
+    totpRequired = Boolean(cfg && cfg.totp_required);
+    if (totpRow) totpRow.hidden = !totpRequired;
+    if (totpInput) totpInput.required = totpRequired;
+    if (loginHint) {
+      if (totpRequired) {
+        loginHint.textContent = "已启用 2FA：请输入持久化口令与 6 位动态验证码。";
+      } else if (cfg && cfg.persistent) {
+        loginHint.textContent = "请输入已配置的持久化登录口令。";
+      } else {
+        loginHint.textContent = "输入本机遥控进程打印的口令。口令不会出现在地址栏里。";
+      }
+    }
+  } catch (_error) {
+    // 兼容旧版未实现 /auth-config 的 serve.py。
+  }
+}
+
+function setPasswordVisible(visible) {
+  if (!passwordInput || !togglePasswordButton) return;
+  const shown = Boolean(visible);
+  passwordInput.type = shown ? "text" : "password";
+  togglePasswordButton.textContent = shown ? "隐藏" : "显示";
+  togglePasswordButton.setAttribute("aria-pressed", shown ? "true" : "false");
+  togglePasswordButton.setAttribute("aria-label", shown ? "隐藏口令" : "显示口令");
+}
+
+if (togglePasswordButton && passwordInput) {
+  let lastTouchAt = 0;
+  const flip = () => setPasswordVisible(passwordInput.type === "password");
+  togglePasswordButton.addEventListener("touchstart", (event) => {
+    event.preventDefault();
+    lastTouchAt = performance.now();
+    flip();
+  }, { passive: false });
+  togglePasswordButton.addEventListener("mousedown", (event) => {
+    event.preventDefault();
+    if (performance.now() - lastTouchAt < 500) return;
+    flip();
+  });
+  togglePasswordButton.addEventListener("click", (event) => {
+    if (event.detail !== 0 || performance.now() - lastTouchAt < 500) return;
+    flip();
+  });
+}
+
+if (logoutButton) {
+  logoutButton.addEventListener("click", async () => {
+    try {
+      await api("/logout", { method: "POST" });
+    } catch (_error) {}
+    handleUnauthorized("已退出登录");
+    refreshAuthConfig();
+  });
+}
+
+if (logoutAllButton) {
+  logoutAllButton.addEventListener("click", async () => {
+    const accepted = window.confirm("踢出全部已登录设备？包含当前手机在内的所有浏览器都需要重新登录。");
+    if (!accepted) return;
+    try {
+      const res = await api("/logout-all", { method: "POST" });
+      const count = res && typeof res.revoked === "number" ? res.revoked : 1;
+      handleUnauthorized(`已下线全部 ${count} 台设备，请重新登录`);
+    } catch (error) {
+      if (error.status !== 401) setStatus(error.message);
+    }
+    refreshAuthConfig();
+  });
+}
+
+loginForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  loginError.textContent = "";
+  const body = { password: passwordInput.value };
+  if (totpRequired && totpInput) {
+    body.totp = totpInput.value.trim();
+  }
+  try {
+    await api("/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    passwordInput.value = "";
+    if (totpInput) totpInput.value = "";
+    setPasswordVisible(false);
+    await enter();
+  } catch (error) {
+    loginError.textContent = error.message;
+  }
+});
+
+function renderInstances(info) {
+  const apiInfo = info.api || {};
+  activeInstancePid = apiInfo.pid || null;
+  availableInstances = Array.isArray(info.instances) && info.instances.length
+    ? info.instances
+    : (apiInfo.pid ? [{ ...apiInfo, active: true }] : []);
+  if (instanceSelect) {
+    instanceSelect.replaceChildren();
+    for (const item of availableInstances) {
+      const option = document.createElement("option");
+      option.value = String(item.pid);
+      option.textContent = `PID ${item.pid} (:${item.port})`;
+      if (item.pid === activeInstancePid) option.selected = true;
+      instanceSelect.appendChild(option);
+    }
+  }
+  const others = info.others || [];
+  const multiHint = availableInstances.length > 1 ? `（共 ${availableInstances.length} 个实例可切换）` : "";
+  if (others.length) {
+    const pids = others.map((item) => item.pid).join("、");
+    notice.textContent = `当前实例 PID ${apiInfo.pid} (:${apiInfo.port})${multiHint}；另检测到未启用 API 的旧实例 PID ${pids}。`;
+  } else {
+    notice.textContent = `当前实例 PID ${apiInfo.pid} (:${apiInfo.port})${multiHint}。`;
+  }
+  const sessionMeta = document.querySelector("#session-meta");
+  if (sessionMeta) {
+    const count = Number(info.sessions || 1);
+    const authInfo = info.auth || {};
+    const badge = authInfo.totp_required ? "口令 + 2FA" : (authInfo.persistent ? "持久化口令" : "临时口令");
+    sessionMeta.textContent = `安全状态：${badge} · 在线设备 ${count} 台`;
+  }
+}
+
+async function switchInstance(pid) {
+  setStatus(`正在切换到实例 PID ${pid}…`);
+  generation += 1;
+  closeActiveSocket();
+  currentTab = null;
+  currentPane = null;
+  cursor = null;
+  streamId = null;
+  wsSupported = true;
+  remoteSizeSynced = false;
+  manualSizeOverride = false;
+  if (term) term.reset();
+  const info = await api("/select-instance", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ pid }),
+  });
+  renderInstances(info);
+  await refreshTabs();
+  if (!currentTab) {
+    setStatus(`已切换到实例 PID ${pid}（当前无打开标签）`);
+  }
+}
+
+async function refreshInstances() {
+  const info = await api("/meta");
+  renderInstances(info);
+}
+
+if (instanceSelect) {
+  instanceSelect.addEventListener("change", () => {
+    const pid = Number(instanceSelect.value);
+    if (!pid || pid === activeInstancePid) return;
+    switchInstance(pid).catch((error) => {
+      if (error.status !== 401) setStatus(error.message);
+    });
+  });
+}
+
+const refreshInstancesButton = document.querySelector("#refresh-instances");
+if (refreshInstancesButton) {
+  refreshInstancesButton.addEventListener("click", () => {
+    refreshInstances().catch((error) => {
+      if (error.status !== 401) setStatus(error.message);
+    });
+  });
+}
+
+async function enter() {
+  const info = await api("/meta");
+  loginView.style.display = "none";
+  appView.style.display = "grid";
+  renderInstances(info);
+  await refreshTabs();
+  await loadSaved();
+  if (tabsTimer) clearInterval(tabsTimer);
+  // 降低后台标签列表轮询频率（15s），避免触及 cpolar 免费版 40 连接/分钟限流；
+  // 打开抽屉、新建/关闭标签或切回前台时会立即刷新。
+  tabsTimer = setInterval(() => {
+    if (document.hidden) return;
+    refreshTabs().catch((error) => {
+      if (error.status !== 401) setStatus(error.message);
+    });
+  }, 15000);
+  pinVisibleArea();
+}
+
+enter().catch(() => {
+  loginView.style.display = "grid";
+  refreshAuthConfig();
+});

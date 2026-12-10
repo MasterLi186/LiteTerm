@@ -901,6 +901,9 @@ pub struct TerminalState {
     replay_parser: Option<Processor>,
     render_revision: u64,
     output_bytes_since_user_input: usize,
+    api_stream_id: u64,
+    api_output_cursor: u64,
+    resize_observer: Option<Arc<dyn Fn(u16, u16) + Send + Sync>>,
 }
 
 impl Drop for TerminalState {

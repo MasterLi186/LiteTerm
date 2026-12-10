@@ -73,7 +73,9 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy
-        run: cargo clippy --locked --bin liteterm-native
+        run: |
+          cargo clippy --locked --bin liteterm-native
+          cargo clippy --locked -p liteterm-relay
 
   build:
     name: Build ${{ matrix.display }}
@@ -135,10 +137,21 @@ jobs:
       - name: Install cargo-packager
         run: cargo install cargo-packager --version 0.11.8 --locked
 
-      - name: Build release binary
-        run: cargo build --release --locked
+      - name: Install Linux musl target
+        if: runner.os == 'Linux'
+        run: rustup target add x86_64-unknown-linux-musl
 
-      - name: Build Linux installer
+      - name: Build release binaries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked --bin liteterm-native
+          cargo build --release --locked -p liteterm-relay --target x86_64-unknown-linux-musl
+
+      - name: Build release binary (Windows / macOS)
+        if: runner.os != 'Linux'
+        run: cargo build --release --locked --bin liteterm-native
+
+      - name: Build Linux installer & relay server bundle
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -150,6 +163,7 @@ jobs:
             exit 1
           fi
           mv "$PACKAGE" "dist/installers/LiteTerm_${BUILD_VERSION}_amd64.deb"
+          ./build.sh relay --skip-build
 
       - name: Build Windows installer
         if: runner.os == 'Windows'
@@ -239,6 +253,15 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Upload relay server artifact
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiteTerm-Relay-Linux-v${{ needs.prepare.outputs.version }}
+          path: dist/installers/LiteTerm-Relay_*.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
   summary:
     name: Publish download guide
     if: always()
@@ -270,6 +293,7 @@ jobs:
               echo
               echo "- \`LiteTerm-Windows-v$VERSION\`：简体中文 NSIS \`.exe\`"
               echo "- \`LiteTerm-Linux-v$VERSION\`：Debian/Ubuntu \`.deb\`"
+              echo "- \`LiteTerm-Relay-Linux-v$VERSION\`：Linux 公网中转服务端 \`.tar.gz\`"
               echo "- \`LiteTerm-macOS-Intel-v$VERSION\`：Intel \`.dmg\`"
               echo "- \`LiteTerm-macOS-Apple-Silicon-v$VERSION\`：Apple Silicon \`.dmg\`"
               echo
@@ -361,6 +385,7 @@ jobs:
             echo "| 平台 | 安装包 |"
             echo "|---|---|"
             echo "| Linux x86_64 | [LiteTerm_${VERSION}_amd64.deb](${DOWNLOAD_BASE}/LiteTerm_${VERSION}_amd64.deb) |"
+            echo "| Linux 公网中转服务端 x86_64 | [LiteTerm-Relay_${VERSION}_linux_amd64.tar.gz](${DOWNLOAD_BASE}/LiteTerm-Relay_${VERSION}_linux_amd64.tar.gz) |"
             echo "| Windows x86_64 | [LiteTerm_${VERSION}_x64-setup.exe](${DOWNLOAD_BASE}/LiteTerm_${VERSION}_x64-setup.exe) |"
             echo "| macOS Intel | [LiteTerm_${VERSION}_x64.dmg](${DOWNLOAD_BASE}/LiteTerm_${VERSION}_x64.dmg) |"
             echo "| macOS Apple Silicon | [LiteTerm_${VERSION}_aarch64.dmg](${DOWNLOAD_BASE}/LiteTerm_${VERSION}_aarch64.dmg) |"

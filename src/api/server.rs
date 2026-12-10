@@ -1,4 +1,13 @@
 use super::*;
+use axum::{
+    extract::ws::{Message, WebSocket, WebSocketUpgrade},
+    http::header::UPGRADE,
+};
+use std::sync::atomic::AtomicUsize;
+use tokio::sync::broadcast::error::RecvError;
+
+const MAX_ACTIVE_WS_CONNECTIONS: usize = 16;
+const WS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
 
 #[derive(Clone)]
 pub(super) struct ApiToken([u8; 32]);
@@ -52,6 +61,36 @@ struct ApiState {
     token: ApiToken,
     bridge: Bridge,
     outputs: OutputRegistry,
+    active_ws: Arc<AtomicUsize>,
+}
+
+struct WsConnectionGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl WsConnectionGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
+        loop {
+            let current = counter.load(Ordering::Acquire);
+            if current >= MAX_ACTIVE_WS_CONNECTIONS {
+                return None;
+            }
+            if counter
+                .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(Self {
+                    counter: Arc::clone(counter),
+                });
+            }
+        }
+    }
+}
+
+impl Drop for WsConnectionGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 pub fn build_router(token_bytes: [u8; 32], bridge: Bridge, outputs: OutputRegistry) -> Router {
@@ -63,6 +102,7 @@ fn build_router_with_token(token: ApiToken, bridge: Bridge, outputs: OutputRegis
         token,
         bridge,
         outputs,
+        active_ws: Arc::new(AtomicUsize::new(0)),
     };
     Router::new()
         .route("/api/v1/tabs", get(list_tabs))
@@ -71,6 +111,8 @@ fn build_router_with_token(token: ApiToken, bridge: Bridge, outputs: OutputRegis
         .route("/api/v1/tabs/{id}/focus", put(focus_tab))
         .route("/api/v1/tabs/{id}/write", post(write_tab))
         .route("/api/v1/tabs/{id}/read", get(read_tab))
+        .route("/api/v1/tabs/{id}/snapshot", get(snapshot_tab))
+        .route("/api/v1/tabs/{id}/ws", get(ws_tab))
         .route("/api/v1/tabs/{id}", delete(close_tab))
         .fallback(api_not_found)
         .method_not_allowed_fallback(api_method_not_allowed)
@@ -97,6 +139,14 @@ async fn require_auth(
 }
 
 async fn enforce_body_limit(request: Request, next: Next) -> Result<Response, ApiError> {
+    if request
+        .headers()
+        .get(UPGRADE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+    {
+        return Ok(next.run(request).await);
+    }
     let (parts, body) = request.into_parts();
     let body = timeout(BODY_READ_TIMEOUT, to_bytes(body, MAX_BODY_BYTES))
         .await
@@ -170,6 +220,25 @@ struct ReadQuery {
     stream_id: Option<u64>,
     limit: Option<usize>,
     raw: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SnapshotQuery {
+    pane_id: Option<String>,
+    history_lines: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WsClientMessage {
+    Write {
+        data: String,
+    },
+    Resync {
+        #[serde(default)]
+        history_lines: Option<usize>,
+    },
+    Ping,
 }
 
 async fn list_tabs(State(state): State<ApiState>) -> Result<Json<serde_json::Value>, ApiError> {
@@ -290,6 +359,357 @@ async fn read_tab(
     })))
 }
 
+async fn resolve_pane_or_default(
+    state: &ApiState,
+    tab_id: &str,
+    pane_id: Option<String>,
+) -> Result<String, ApiError> {
+    match clean_pane_id(pane_id)? {
+        Some(pane_id) => Ok(pane_id),
+        None => match state
+            .bridge
+            .call(ApiOperation::ResolvePane {
+                tab_id: tab_id.to_owned(),
+            })
+            .await?
+        {
+            ApiReply::PaneResolved { pane_id } => Ok(pane_id),
+            _ => Err(unexpected_reply()),
+        },
+    }
+}
+
+fn snapshot_json(tab_id: &str, pane_id: &str, snapshot: &PaneSnapshot) -> serde_json::Value {
+    serde_json::json!({
+        "type": "snapshot",
+        "tab_id": tab_id,
+        "pane_id": pane_id,
+        "cols": snapshot.cols,
+        "rows": snapshot.rows,
+        "cursor_col": snapshot.cursor_col,
+        "cursor_row": snapshot.cursor_row,
+        "cursor_visible": snapshot.cursor_visible,
+        "alt_screen": snapshot.alt_screen,
+        "app_cursor": snapshot.app_cursor,
+        "bracketed_paste": snapshot.bracketed_paste,
+        "stream_id": snapshot.stream_id,
+        "cursor": snapshot.cursor,
+        "ansi": snapshot.ansi,
+        "text": snapshot.text,
+    })
+}
+
+async fn snapshot_tab(
+    State(state): State<ApiState>,
+    AxumPath(tab_id): AxumPath<String>,
+    ApiQuery(query): ApiQuery<SnapshotQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let pane_id = resolve_pane_or_default(&state, &tab_id, query.pane_id).await?;
+    let history_lines = query
+        .history_lines
+        .unwrap_or(DEFAULT_SNAPSHOT_HISTORY_LINES)
+        .min(MAX_SNAPSHOT_HISTORY_LINES);
+    let snapshot = state.outputs.snapshot(&tab_id, &pane_id, history_lines)?;
+    Ok(Json(snapshot_json(&tab_id, &pane_id, &snapshot)))
+}
+
+async fn ws_tab(
+    State(state): State<ApiState>,
+    AxumPath(tab_id): AxumPath<String>,
+    ApiQuery(query): ApiQuery<SnapshotQuery>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    let pane_id = resolve_pane_or_default(&state, &tab_id, query.pane_id).await?;
+    let history_lines = query
+        .history_lines
+        .unwrap_or(DEFAULT_SNAPSHOT_HISTORY_LINES)
+        .min(MAX_SNAPSHOT_HISTORY_LINES);
+    // 提前校验面板流是否存在，避免升级后立即断开。
+    let (_initial_stream_id, rx) = state.outputs.subscribe(&tab_id, &pane_id)?;
+    let Some(guard) = WsConnectionGuard::try_acquire(&state.active_ws) else {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_ws_connections",
+            "WebSocket 连接数已达上限",
+        ));
+    };
+    Ok(ws
+        .max_message_size(MAX_BODY_BYTES)
+        .on_upgrade(move |socket| {
+            handle_ws_session(socket, state, tab_id, pane_id, history_lines, rx, guard)
+        }))
+}
+
+async fn send_ws_json(socket: &mut WebSocket, value: serde_json::Value) -> bool {
+    let Ok(text) = serde_json::to_string(&value) else {
+        return false;
+    };
+    socket.send(Message::Text(text.into())).await.is_ok()
+}
+
+async fn handle_ws_session(
+    mut socket: WebSocket,
+    state: ApiState,
+    tab_id: String,
+    pane_id: String,
+    default_history_lines: usize,
+    mut rx: tokio::sync::broadcast::Receiver<StreamEvent>,
+    _guard: WsConnectionGuard,
+) {
+    let mut utf8 = Utf8StreamBuffer::default();
+    let (mut current_stream_id, mut last_sent_cursor) =
+        match state
+            .outputs
+            .snapshot(&tab_id, &pane_id, default_history_lines)
+        {
+            Ok(snapshot) => {
+                if !send_ws_json(&mut socket, snapshot_json(&tab_id, &pane_id, &snapshot)).await {
+                    return;
+                }
+                (snapshot.stream_id, snapshot.cursor)
+            }
+            Err(error) => {
+                let _ = send_ws_json(
+                    &mut socket,
+                    serde_json::json!({
+                        "type": "error",
+                        "code": error.code(),
+                        "error": error.message(),
+                    }),
+                )
+                .await;
+                let _ = socket.send(Message::Close(None)).await;
+                return;
+            }
+        };
+
+    let mut heartbeat = tokio::time::interval(WS_HEARTBEAT_INTERVAL);
+    heartbeat.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = heartbeat.tick() => {
+                if socket.send(Message::Ping(Bytes::new())).await.is_err() {
+                    break;
+                }
+            }
+            event = rx.recv() => {
+                match event {
+                    Ok(StreamEvent::Output { stream_id, cursor, data }) => {
+                        if stream_id != current_stream_id || cursor <= last_sent_cursor {
+                            continue;
+                        }
+                        let start_cursor = cursor.saturating_sub(data.len() as u64);
+                        let slice = if start_cursor < last_sent_cursor {
+                            let skip = usize::try_from(last_sent_cursor - start_cursor)
+                                .unwrap_or(data.len())
+                                .min(data.len());
+                            &data[skip..]
+                        } else {
+                            &data[..]
+                        };
+                        last_sent_cursor = cursor;
+                        let text = utf8.push(slice);
+                        if !text.is_empty()
+                            && !send_ws_json(
+                                &mut socket,
+                                serde_json::json!({
+                                    "type": "output",
+                                    "stream_id": stream_id,
+                                    "cursor": cursor,
+                                    "data": text,
+                                }),
+                            )
+                            .await
+                        {
+                            break;
+                        }
+                    }
+                    Ok(StreamEvent::Resize { stream_id, cols, rows }) => {
+                        if stream_id != current_stream_id {
+                            continue;
+                        }
+                        if !send_ws_json(
+                            &mut socket,
+                            serde_json::json!({
+                                "type": "resize",
+                                "stream_id": stream_id,
+                                "cols": cols,
+                                "rows": rows,
+                            }),
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Ok(StreamEvent::Closed { stream_id }) => {
+                        if stream_id != current_stream_id {
+                            continue;
+                        }
+                        let _ = send_ws_json(
+                            &mut socket,
+                            serde_json::json!({
+                                "type": "closed",
+                                "stream_id": stream_id,
+                                "reason": "终端会话已结束或重连",
+                            }),
+                        )
+                        .await;
+                        let _ = socket.send(Message::Close(None)).await;
+                        break;
+                    }
+                    Err(RecvError::Lagged(_)) => {
+                        // 弱网消费落后时自动抓取最新完整快照对齐，避免花屏或丢状态。
+                        utf8.clear();
+                        match state.outputs.snapshot(&tab_id, &pane_id, default_history_lines) {
+                            Ok(snapshot) => {
+                                current_stream_id = snapshot.stream_id;
+                                last_sent_cursor = snapshot.cursor;
+                                if !send_ws_json(
+                                    &mut socket,
+                                    snapshot_json(&tab_id, &pane_id, &snapshot),
+                                )
+                                .await
+                                {
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                let _ = send_ws_json(
+                                    &mut socket,
+                                    serde_json::json!({
+                                        "type": "closed",
+                                        "stream_id": current_stream_id,
+                                        "reason": "终端流不可用",
+                                    }),
+                                )
+                                .await;
+                                break;
+                            }
+                        }
+                    }
+                    Err(RecvError::Closed) => {
+                        let _ = send_ws_json(
+                            &mut socket,
+                            serde_json::json!({
+                                "type": "closed",
+                                "stream_id": current_stream_id,
+                                "reason": "终端会话已结束",
+                            }),
+                        )
+                        .await;
+                        let _ = socket.send(Message::Close(None)).await;
+                        break;
+                    }
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        let Ok(message) = serde_json::from_str::<WsClientMessage>(&text) else {
+                            if !send_ws_json(
+                                &mut socket,
+                                serde_json::json!({
+                                    "type": "error",
+                                    "code": "bad_request",
+                                    "error": "无效 WebSocket JSON 消息",
+                                }),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            continue;
+                        };
+                        match message {
+                            WsClientMessage::Write { data } => {
+                                if data.is_empty() {
+                                    continue;
+                                }
+                                if let Err(error) = state
+                                    .bridge
+                                    .call(ApiOperation::Write {
+                                        tab_id: tab_id.clone(),
+                                        pane_id: Some(pane_id.clone()),
+                                        data: data.into_bytes(),
+                                    })
+                                    .await
+                                {
+                                    if !send_ws_json(
+                                        &mut socket,
+                                        serde_json::json!({
+                                            "type": "error",
+                                            "code": error.code(),
+                                            "error": error.message(),
+                                        }),
+                                    )
+                                    .await
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            WsClientMessage::Resync { history_lines } => {
+                                utf8.clear();
+                                let lines = history_lines
+                                    .unwrap_or(default_history_lines)
+                                    .min(MAX_SNAPSHOT_HISTORY_LINES);
+                                match state.outputs.snapshot(&tab_id, &pane_id, lines) {
+                                    Ok(snapshot) => {
+                                        current_stream_id = snapshot.stream_id;
+                                        last_sent_cursor = snapshot.cursor;
+                                        if !send_ws_json(
+                                            &mut socket,
+                                            snapshot_json(&tab_id, &pane_id, &snapshot),
+                                        )
+                                        .await
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Err(error) => {
+                                        if !send_ws_json(
+                                            &mut socket,
+                                            serde_json::json!({
+                                                "type": "error",
+                                                "code": error.code(),
+                                                "error": error.message(),
+                                            }),
+                                        )
+                                        .await
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            WsClientMessage::Ping => {
+                                if !send_ws_json(
+                                    &mut socket,
+                                    serde_json::json!({ "type": "pong" }),
+                                )
+                                .await
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if socket.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Binary(_))) => {}
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                }
+            }
+        }
+    }
+}
+
 async fn close_tab(
     State(state): State<ApiState>,
     AxumPath(tab_id): AxumPath<String>,
@@ -372,10 +792,12 @@ impl Default for ApiServerConfig {
         let config_dir = dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("guishell");
-        Self {
-            config_dir,
-            port: 19526,
-        }
+        let port = std::env::var("LITETERM_API_PORT")
+            .ok()
+            .and_then(|value| value.trim().parse::<u16>().ok())
+            .filter(|&port| port > 0)
+            .unwrap_or(DEFAULT_API_PORT);
+        Self { config_dir, port }
     }
 }
 
@@ -386,17 +808,27 @@ pub struct DiscoveryPort {
     pub instance: String,
 }
 
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+struct InstanceDiscovery {
+    port: u16,
+    pid: u32,
+    instance: String,
+    token: String,
+}
+
 struct DiscoveryGuard {
-    token_path: PathBuf,
-    token_contents: Vec<u8>,
-    port_path: PathBuf,
-    port_contents: Vec<u8>,
+    primary: Option<(PathBuf, Vec<u8>, PathBuf, Vec<u8>)>,
+    instance_path: PathBuf,
+    instance_contents: Vec<u8>,
 }
 
 impl DiscoveryGuard {
     fn cleanup(&self) {
-        remove_if_owned(&self.port_path, &self.port_contents);
-        remove_if_owned(&self.token_path, &self.token_contents);
+        if let Some((token_path, token_contents, port_path, port_contents)) = &self.primary {
+            remove_if_owned(port_path, port_contents);
+            remove_if_owned(token_path, token_contents);
+        }
+        remove_if_owned(&self.instance_path, &self.instance_contents);
     }
 }
 
@@ -409,10 +841,9 @@ impl Drop for DiscoveryGuard {
 impl fmt::Debug for DiscoveryGuard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DiscoveryGuard")
-            .field("token_path", &self.token_path)
-            .field("token_contents", &"[REDACTED]")
-            .field("port_path", &self.port_path)
-            .field("port_contents", &"[REDACTED]")
+            .field("has_primary", &self.primary.is_some())
+            .field("instance_path", &self.instance_path)
+            .field("instance_contents", &"[REDACTED]")
             .finish()
     }
 }
@@ -479,19 +910,55 @@ impl fmt::Debug for ApiServerHandle {
     }
 }
 
+async fn bind_loopback_listener(requested_port: u16) -> Result<TcpListener, ApiError> {
+    let explicit_env_port = std::env::var("LITETERM_API_PORT")
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty());
+    let allow_fallback = requested_port == DEFAULT_API_PORT && !explicit_env_port;
+    let attempts = if allow_fallback {
+        MAX_API_PORT_ATTEMPTS
+    } else {
+        1
+    };
+
+    let mut last_error: Option<io::Error> = None;
+    for offset in 0..attempts {
+        let Some(port) = requested_port.checked_add(offset) else {
+            break;
+        };
+        let bind_address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+        match TcpListener::bind(bind_address).await {
+            Ok(listener) => return Ok(listener),
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse && offset + 1 < attempts => {
+                last_error = Some(error);
+                continue;
+            }
+            Err(error) => {
+                return Err(ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "bind_failed",
+                    format!("无法绑定 Native HTTP API: {error}"),
+                ));
+            }
+        }
+    }
+
+    let detail = last_error
+        .map(|error| error.to_string())
+        .unwrap_or_else(|| "端口范围内均已被占用".to_string());
+    Err(ApiError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "bind_failed",
+        format!("无法绑定 Native HTTP API: {detail}"),
+    ))
+}
+
 pub async fn start_server(
     config: ApiServerConfig,
     bridge: Bridge,
     outputs: OutputRegistry,
 ) -> Result<ApiServerHandle, ApiError> {
-    let bind_address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, config.port);
-    let listener = TcpListener::bind(bind_address).await.map_err(|error| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "bind_failed",
-            format!("无法绑定 Native HTTP API: {error}"),
-        )
-    })?;
+    let listener = bind_loopback_listener(config.port).await?;
     let address = match listener.local_addr().map_err(io_api_error)? {
         SocketAddr::V4(address) if *address.ip() == Ipv4Addr::LOCALHOST => address,
         _ => {
@@ -504,7 +971,7 @@ pub async fn start_server(
     };
 
     let token = ApiToken::generate()?;
-    let guard = publish_discovery(&config.config_dir, address.port(), &token)?;
+    let guard = publish_discovery(&config.config_dir, address.port(), config.port, &token)?;
     let app = build_router_with_token(token, bridge, outputs);
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let task = tokio::spawn(async move {
@@ -523,35 +990,100 @@ pub async fn start_server(
     })
 }
 
+fn pid_is_live(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some(end) = stat.rfind(')') else {
+            return false;
+        };
+        let state = stat.as_bytes().get(end + 2).copied();
+        state.is_some_and(|ch| ch != b'Z')
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        // SAFETY: signal 0 仅用于检测进程是否存在，不会实际发送信号。
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+fn should_claim_primary_discovery(config_dir: &Path, requested_port: u16) -> bool {
+    if requested_port == 0 {
+        return true;
+    }
+    let port_path = config_dir.join(PORT_FILE_NAME);
+    let Ok(raw) = fs::read(&port_path) else {
+        return true;
+    };
+    let Ok(existing) = serde_json::from_slice::<DiscoveryPort>(&raw) else {
+        return true;
+    };
+    existing.pid == std::process::id() || !pid_is_live(existing.pid)
+}
+
 fn publish_discovery(
     config_dir: &Path,
     port: u16,
+    requested_port: u16,
     token: &ApiToken,
 ) -> Result<DiscoveryGuard, ApiError> {
     create_private_dir(config_dir).map_err(io_api_error)?;
 
+    let pid = std::process::id();
     let instance = random_hex(16)?;
-    let token_contents = token.encoded().into_bytes();
-    let port_contents = serde_json::to_vec(&DiscoveryPort {
+    let encoded_token = token.encoded();
+
+    let instances_dir = config_dir.join(INSTANCES_DIR_NAME);
+    create_private_dir(&instances_dir).map_err(io_api_error)?;
+    let instance_path = instances_dir.join(format!("{pid}.json"));
+    let instance_contents = serde_json::to_vec(&InstanceDiscovery {
         port,
-        pid: std::process::id(),
+        pid,
         instance: instance.clone(),
+        token: encoded_token.clone(),
     })
     .map_err(json_error)?;
-    let token_path = config_dir.join(TOKEN_FILE_NAME);
-    let port_path = config_dir.join(PORT_FILE_NAME);
+    atomic_publish(&instance_path, &instance_contents, &instance).map_err(io_api_error)?;
 
-    atomic_publish(&token_path, &token_contents, &instance).map_err(io_api_error)?;
-    if let Err(error) = atomic_publish(&port_path, &port_contents, &instance) {
-        remove_if_owned(&token_path, &token_contents);
-        return Err(io_api_error(error));
-    }
+    let primary = if should_claim_primary_discovery(config_dir, requested_port) {
+        let token_contents = encoded_token.into_bytes();
+        let port_contents = serde_json::to_vec(&DiscoveryPort {
+            port,
+            pid,
+            instance: instance.clone(),
+        })
+        .map_err(json_error)?;
+        let token_path = config_dir.join(TOKEN_FILE_NAME);
+        let port_path = config_dir.join(PORT_FILE_NAME);
+
+        if let Err(error) = atomic_publish(&token_path, &token_contents, &instance) {
+            remove_if_owned(&instance_path, &instance_contents);
+            return Err(io_api_error(error));
+        }
+        if let Err(error) = atomic_publish(&port_path, &port_contents, &instance) {
+            remove_if_owned(&token_path, &token_contents);
+            remove_if_owned(&instance_path, &instance_contents);
+            return Err(io_api_error(error));
+        }
+        Some((token_path, token_contents, port_path, port_contents))
+    } else {
+        None
+    };
 
     Ok(DiscoveryGuard {
-        token_path,
-        token_contents,
-        port_path,
-        port_contents,
+        primary,
+        instance_path,
+        instance_contents,
     })
 }
 

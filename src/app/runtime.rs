@@ -67,8 +67,36 @@ impl App {
         let output_sink = self
             .api_outputs
             .begin_stream(tab_id.clone(), pane_id.clone());
+        let stream_id = output_sink.stream_id();
         self.api_streams
-            .insert(pane_id.clone(), (tab_id.clone(), output_sink.stream_id()));
+            .insert(pane_id.clone(), (tab_id.clone(), stream_id));
+        {
+            let resize_sink = output_sink.clone();
+            let mut term = terminal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            term.set_api_stream_tracking(
+                stream_id,
+                Some(Arc::new(move |cols, rows| {
+                    resize_sink.notify_resize(cols, rows);
+                })),
+            );
+        }
+        {
+            let weak_terminal = Arc::downgrade(&terminal);
+            self.api_outputs.set_snapshot_provider(
+                &tab_id,
+                &pane_id,
+                stream_id,
+                Arc::new(move |history_lines| {
+                    let terminal = weak_terminal.upgrade()?;
+                    let guard = terminal
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.api_snapshot(history_lines)
+                }),
+            );
+        }
 
         let redraw_proxy = self.proxy.clone();
         let event_proxy = self.proxy.clone();

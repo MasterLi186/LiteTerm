@@ -28,7 +28,20 @@ impl TerminalState {
             replay_parser: None,
             render_revision: 1,
             output_bytes_since_user_input: 0,
+            api_stream_id: 0,
+            api_output_cursor: 0,
+            resize_observer: None,
         }
+    }
+
+    pub fn set_api_stream_tracking(
+        &mut self,
+        stream_id: u64,
+        resize_observer: Option<Arc<dyn Fn(u16, u16) + Send + Sync>>,
+    ) {
+        self.api_stream_id = stream_id;
+        self.api_output_cursor = 0;
+        self.resize_observer = resize_observer;
     }
 
     pub fn new_replay(cols: u16, rows: u16) -> Self {
@@ -493,6 +506,9 @@ impl TerminalState {
         if let Some(tx) = &self.ssh_resize_tx {
             let _ = tx.try_send((cols, rows));
         }
+        if let Some(observer) = &self.resize_observer {
+            observer(cols, rows);
+        }
         self.request_snapshot_if_due(Instant::now());
     }
 
@@ -525,48 +541,162 @@ impl TerminalState {
             self.scroll_offset = 0;
             return;
         }
-        // 清屏：先保存光标所在行（通常就是 shell 提示符），清空视图后把它放回首行，
-        // 光标回到该行原来的列。这样清屏后仍能看到提示符，和 WindTerm 的效果一致；
-        // 顺带把提示符行留在顶部，shell 后续输出会从下面继续。
-        let saved_line = self.capture_cursor_line();
+        // 清屏：先保存当前交互提示符块（支持单行、软折行以及双行/盒绘多行 shell 提示符），
+        // 清空视图后放回可见区顶部并将光标恢复到原相对行列，避免多行提示符只剩 `> `。
+        let saved_block = self.capture_prompt_block();
         self.process_pty_output(&mut parser, b"\x1b[2J\x1b[H");
-        self.restore_line_at_top(saved_line);
+        self.restore_prompt_block_at_top(saved_block);
         self.scroll_offset = 0;
     }
 
-    /// 拷贝光标所在的可见行；备用屏（vim 等）或尚未初始化终端时返回 None。
-    fn capture_cursor_line(&self) -> Option<(usize, Vec<Cell>)> {
+    /// 拷贝当前光标所在的交互提示符块（包含软折行与多行提示符的上一行信息头）；
+    /// 备用屏（vim 等）或尚未初始化终端时返回 None。
+    fn capture_prompt_block(&self) -> Option<CapturedPromptBlock> {
         let term = self.term.as_ref()?;
         if term.mode().contains(TermMode::ALT_SCREEN) {
             return None;
         }
         let grid = term.grid();
         let point = grid.cursor.point;
-        if point.line.0 < 0 {
+        let cursor_line = point.line.0;
+        let cols = self.cols as usize;
+        let rows = self.rows as usize;
+        if cursor_line < 0 || cols == 0 || rows == 0 {
             return None;
         }
-        let row = &grid[point.line];
-        let cells = (0..self.cols as usize)
-            .map(|column| row[Column(column)].clone())
-            .collect();
-        Some((point.column.0, cells))
+
+        // 1) 回溯软折行（Flags::WRAPLINE），把当前逻辑输入行的全部折行纳入保存范围
+        let mut start_line = cursor_line;
+        while start_line > 0 {
+            let prev_last = &grid[Line(start_line - 1)][Column(cols - 1)];
+            if prev_last.flags.contains(Flags::WRAPLINE) {
+                start_line -= 1;
+            } else {
+                break;
+            }
+        }
+
+        // 2) 若当前逻辑行是多行提示符的输入行（如 `> `、`$ `、`❯ `、`└─$ `），
+        //    继续向上包含紧邻的非空提示符信息头（如 `[15:17:49] user@host /path`），并跟随其软折行。
+        let first_line_text = grid_line_text(grid, Line(start_line), cols);
+        if is_multiline_prompt_input_line(&first_line_text) && start_line > 0 {
+            let header_line = start_line - 1;
+            let header_text = grid_line_text(grid, Line(header_line), cols);
+            if !header_text.trim().is_empty() && !is_bare_prompt_sigil_only(&header_text) {
+                start_line = header_line;
+                while start_line > 0 {
+                    let prev_last = &grid[Line(start_line - 1)][Column(cols - 1)];
+                    if prev_last.flags.contains(Flags::WRAPLINE) {
+                        start_line -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                // 3 行盒绘提示符（如 `┌─` / `├─` / `└─$`）再向上最多多保留 1 行顶框
+                if start_line > 0 {
+                    let top_text = grid_line_text(grid, Line(start_line), cols);
+                    if top_text.trim_start().starts_with(['├', '│']) {
+                        let candidate = grid_line_text(grid, Line(start_line - 1), cols);
+                        if candidate.trim_start().starts_with(['┌', '╭', '┏']) {
+                            start_line -= 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 避免保存行数超过当前子屏高度（极矮分屏保护）
+        let max_lines = rows.min(6) as i32;
+        if cursor_line - start_line + 1 > max_lines {
+            start_line = cursor_line - max_lines + 1;
+        }
+
+        let mut lines = Vec::with_capacity((cursor_line - start_line + 1) as usize);
+        for line_idx in start_line..=cursor_line {
+            let row = &grid[Line(line_idx)];
+            let cells = (0..cols)
+                .map(|column| row[Column(column)].clone())
+                .collect();
+            lines.push(cells);
+        }
+
+        Some(CapturedPromptBlock {
+            cursor_row_offset: (cursor_line - start_line) as usize,
+            cursor_col: point.column.0,
+            lines,
+        })
     }
 
-    /// 清屏后把保存的行写回可见首行，并把光标放到该行的原列。
-    fn restore_line_at_top(&mut self, saved: Option<(usize, Vec<Cell>)>) {
-        let Some((column, cells)) = saved else {
+    /// 清屏后把保存的提示符块写回可见区顶部，并把光标放到原相对行与原列。
+    fn restore_prompt_block_at_top(&mut self, saved: Option<CapturedPromptBlock>) {
+        let Some(block) = saved else {
             return;
         };
         let Some(term) = self.term.as_mut() else {
             return;
         };
         let grid = term.grid_mut();
-        for (index, cell) in cells.into_iter().enumerate() {
-            grid[Line(0)][Column(index)] = cell;
+        for (row_idx, cells) in block.lines.into_iter().enumerate() {
+            if row_idx >= self.rows as usize {
+                break;
+            }
+            for (col_idx, cell) in cells.into_iter().enumerate() {
+                grid[Line(row_idx as i32)][Column(col_idx)] = cell;
+            }
         }
-        grid.cursor.point = Point::new(Line(0), Column(column));
+        let target_row = block
+            .cursor_row_offset
+            .min(self.rows.saturating_sub(1) as usize);
+        grid.cursor.point = Point::new(Line(target_row as i32), Column(block.cursor_col));
         self.mark_render_dirty();
     }
+}
+
+struct CapturedPromptBlock {
+    cursor_row_offset: usize,
+    cursor_col: usize,
+    lines: Vec<Vec<Cell>>,
+}
+
+fn grid_line_text(grid: &alacritty_terminal::grid::Grid<Cell>, line: Line, cols: usize) -> String {
+    let row = &grid[line];
+    let mut text = String::with_capacity(cols);
+    for col in 0..cols {
+        let cell = &row[Column(col)];
+        if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+            text.push(cell.c);
+        }
+    }
+    text.trim_end().to_string()
+}
+
+fn is_multiline_prompt_input_line(line_text: &str) -> bool {
+    let trimmed = line_text.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // 盒绘多行提示符输入行（如 `└─$ `、`╰─❯ `、`┗─> `）
+    if trimmed.starts_with(['└', '╰', '┗']) {
+        return true;
+    }
+    // 常见多行 shell 提示符次行（如 `> `、`$ `、`# `、`% `、`❯ `、`➜ `）
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if matches!(
+        first,
+        '>' | '$' | '#' | '%' | '❯' | '➜' | '›' | '»' | 'λ' | '▶' | '→'
+    ) {
+        return chars.next().is_none_or(char::is_whitespace);
+    }
+    false
+}
+
+fn is_bare_prompt_sigil_only(line_text: &str) -> bool {
+    let trimmed = line_text.trim();
+    trimmed.chars().count() == 1
+        && trimmed.starts_with(['>', '$', '#', '%', '❯', '➜', '›', '»', 'λ', '▶', '→'])
 }
 
 fn contains_line_terminator(text: &str) -> bool {

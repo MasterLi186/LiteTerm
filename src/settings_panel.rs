@@ -1,6 +1,8 @@
+use crate::remote::{auth::TotpSetupInfo, RemoteStatusSnapshot};
 use crate::settings::{
-    resolve_existing_download_directory, validate_zmodem_timeout, Settings, MAX_SIDEBAR_WIDTH,
-    MAX_ZMODEM_TIMEOUT_SECS, MIN_SIDEBAR_WIDTH, MIN_ZMODEM_TIMEOUT_SECS,
+    resolve_existing_download_directory, validate_zmodem_timeout, Settings, MAX_REMOTE_PORT,
+    MAX_SIDEBAR_WIDTH, MAX_ZMODEM_TIMEOUT_SECS, MIN_REMOTE_PORT, MIN_SIDEBAR_WIDTH,
+    MIN_ZMODEM_TIMEOUT_SECS,
 };
 use crate::shortcuts::{KeyChord, ShortcutAction, ShortcutSettings};
 use crate::themes::{all_themes, theme_by_name};
@@ -42,6 +44,12 @@ pub struct SettingsDraft {
     pub zmodem_download_dir: String,
     pub zmodem_timeout_secs: u32,
     pub shortcuts: ShortcutSettings,
+    pub remote_enabled: bool,
+    pub remote_port: u16,
+    pub remote_bind_mode: String,
+    pub remote_relay_enabled: bool,
+    pub remote_relay_url: String,
+    pub remote_relay_token: String,
 }
 
 impl From<&Settings> for SettingsDraft {
@@ -68,6 +76,12 @@ impl From<&Settings> for SettingsDraft {
             zmodem_download_dir: settings.zmodem.download_dir.clone(),
             zmodem_timeout_secs: settings.zmodem.timeout_secs,
             shortcuts: settings.shortcuts.clone(),
+            remote_enabled: settings.remote.enabled,
+            remote_port: settings.remote.port,
+            remote_bind_mode: settings.remote.bind_mode.clone(),
+            remote_relay_enabled: settings.remote.relay_enabled,
+            remote_relay_url: settings.remote.relay_url.clone(),
+            remote_relay_token: settings.remote.relay_token.clone(),
         }
     }
 }
@@ -111,6 +125,18 @@ impl SettingsDraft {
         validate_zmodem_timeout(self.zmodem_timeout_secs)?;
         resolve_existing_download_directory(&self.zmodem_download_dir)
             .map_err(|error| format!("ZMODEM 下载目录无效：{error}"))?;
+        if !(MIN_REMOTE_PORT..=MAX_REMOTE_PORT).contains(&self.remote_port) {
+            return Err(format!(
+                "远程控制端口必须在 {MIN_REMOTE_PORT} 到 {MAX_REMOTE_PORT} 之间"
+            ));
+        }
+        if !matches!(self.remote_bind_mode.as_str(), "loopback" | "lan") {
+            return Err("远程控制监听模式无效".into());
+        }
+        if self.remote_enabled && self.remote_relay_enabled {
+            liteterm_native_api::relay_protocol::normalize_relay_ws_url(&self.remote_relay_url)
+                .map_err(|error| format!("公网中转地址无效：{error}"))?;
+        }
         self.shortcuts.validate()
     }
 }
@@ -122,6 +148,24 @@ pub enum SettingsPanelAction {
     Cancel,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteFeedbackScope {
+    Password,
+    Totp,
+    Status,
+}
+
+#[derive(Debug, Clone)]
+pub enum RemotePanelCommand {
+    SetPassword(String),
+    EnableTotp,
+    DisableTotp,
+    VerifyTotp(String),
+    RevokeAllSessions,
+    RestartService,
+    CopyText { label: String, text: String },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 enum SettingsSection {
     #[default]
@@ -131,6 +175,7 @@ enum SettingsSection {
     Ssh,
     Transfer,
     Zmodem,
+    Remote,
     About,
 }
 
@@ -146,6 +191,15 @@ pub struct SettingsPanel {
     base: Settings,
     section: SettingsSection,
     feedback: Option<String>,
+    remote_status: RemoteStatusSnapshot,
+    remote_totp_setup: Option<TotpSetupInfo>,
+    remote_new_password: String,
+    remote_confirm_password: String,
+    remote_show_password: bool,
+    remote_show_relay_token: bool,
+    remote_totp_probe: String,
+    remote_feedback: Option<(RemoteFeedbackScope, String, bool)>,
+    remote_commands: Vec<RemotePanelCommand>,
 }
 
 impl Default for SettingsPanel {
@@ -162,6 +216,15 @@ impl Default for SettingsPanel {
             base,
             section: SettingsSection::Terminal,
             feedback: None,
+            remote_status: RemoteStatusSnapshot::default(),
+            remote_totp_setup: None,
+            remote_new_password: String::new(),
+            remote_confirm_password: String::new(),
+            remote_show_password: false,
+            remote_show_relay_token: false,
+            remote_totp_probe: String::new(),
+            remote_feedback: None,
+            remote_commands: Vec::new(),
         }
     }
 }
@@ -224,6 +287,32 @@ impl SettingsPanel {
         self.draft.sidebar_width
     }
 
+    pub fn sync_remote_status(
+        &mut self,
+        status: RemoteStatusSnapshot,
+        totp_setup: Option<TotpSetupInfo>,
+    ) {
+        self.remote_status = status;
+        self.remote_totp_setup = totp_setup;
+    }
+
+    pub fn take_remote_commands(&mut self) -> Vec<RemotePanelCommand> {
+        std::mem::take(&mut self.remote_commands)
+    }
+
+    pub fn set_remote_feedback(
+        &mut self,
+        scope: RemoteFeedbackScope,
+        message: String,
+        is_error: bool,
+    ) {
+        self.remote_feedback = Some((scope, message, is_error));
+    }
+
+    pub fn set_remote_totp_setup(&mut self, info: Option<TotpSetupInfo>) {
+        self.remote_totp_setup = info;
+    }
+
     fn reset_draft(&mut self) {
         self.draft = SettingsDraft::from(&self.base);
         self.error = None;
@@ -269,6 +358,12 @@ impl SettingsPanel {
         settings.zmodem.download_dir = self.draft.zmodem_download_dir.trim().to_string();
         settings.zmodem.timeout_secs = self.draft.zmodem_timeout_secs;
         settings.shortcuts = self.draft.shortcuts.clone();
+        settings.remote.enabled = self.draft.remote_enabled;
+        settings.remote.port = self.draft.remote_port;
+        settings.remote.bind_mode = self.draft.remote_bind_mode.clone();
+        settings.remote.relay_enabled = self.draft.remote_relay_enabled;
+        settings.remote.relay_url = self.draft.remote_relay_url.trim().to_string();
+        settings.remote.relay_token = self.draft.remote_relay_token.trim().to_string();
         Ok(settings)
     }
 

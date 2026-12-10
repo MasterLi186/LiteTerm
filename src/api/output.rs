@@ -1,4 +1,72 @@
 use super::*;
+use tokio::sync::broadcast;
+
+pub const DEFAULT_SNAPSHOT_HISTORY_LINES: usize = 500;
+pub const MAX_SNAPSHOT_HISTORY_LINES: usize = 2000;
+pub const STREAM_BROADCAST_CAPACITY: usize = 256;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PaneSnapshot {
+    pub cols: u16,
+    pub rows: u16,
+    pub cursor_col: u16,
+    pub cursor_row: u16,
+    pub cursor_visible: bool,
+    pub alt_screen: bool,
+    pub app_cursor: bool,
+    pub bracketed_paste: bool,
+    pub stream_id: u64,
+    pub cursor: u64,
+    pub ansi: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StreamEvent {
+    Output {
+        stream_id: u64,
+        cursor: u64,
+        data: Vec<u8>,
+    },
+    Resize {
+        stream_id: u64,
+        cols: u16,
+        rows: u16,
+    },
+    Closed {
+        stream_id: u64,
+    },
+}
+
+pub type SnapshotProvider = Arc<dyn Fn(usize) -> Option<PaneSnapshot> + Send + Sync>;
+
+/// 将可能被拆包的多字节 UTF-8 序列缓冲到下一块完整后再输出，避免产生替换字符。
+#[derive(Default)]
+pub(super) struct Utf8StreamBuffer {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamBuffer {
+    pub(super) fn push(&mut self, bytes: &[u8]) -> String {
+        if bytes.is_empty() && self.pending.is_empty() {
+            return String::new();
+        }
+        self.pending.extend_from_slice(bytes);
+        let complete_end = complete_utf8_prefix_end(&self.pending, 0, self.pending.len());
+        let text = valid_utf8_without_replacement(&self.pending[..complete_end]);
+        self.pending.drain(..complete_end);
+        // 防止异常数据长期滞留：合法的不完整 UTF-8 尾巴最多 3 字节。
+        if self.pending.len() > 4 {
+            let overflow = self.pending.len() - 3;
+            self.pending.drain(..overflow);
+        }
+        text
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.pending.clear();
+    }
+}
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct TerminalKey {
@@ -316,9 +384,16 @@ fn valid_utf8_without_replacement(bytes: &[u8]) -> String {
     output
 }
 
+struct PaneStreamChannel {
+    stream_id: u64,
+    events: broadcast::Sender<StreamEvent>,
+    snapshot_provider: RwLock<Option<SnapshotProvider>>,
+}
+
 #[derive(Default)]
 struct RegistryState {
     rings: HashMap<TerminalKey, Arc<Mutex<OutputRing>>>,
+    channels: HashMap<TerminalKey, Arc<PaneStreamChannel>>,
     default_panes: HashMap<String, String>,
 }
 
@@ -355,16 +430,83 @@ impl OutputRegistry {
         let key = TerminalKey::new(tab_id, pane_id);
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         let ring = Arc::new(Mutex::new(OutputRing::with_capacity(stream_id, capacity)));
-        let mut state = write_lock(&self.state);
-        state
-            .default_panes
-            .insert(key.tab_id.clone(), key.pane_id.clone());
-        state.rings.insert(key.clone(), Arc::clone(&ring));
+        let (events, _) = broadcast::channel(STREAM_BROADCAST_CAPACITY);
+        let channel = Arc::new(PaneStreamChannel {
+            stream_id,
+            events: events.clone(),
+            snapshot_provider: RwLock::new(None),
+        });
+        let previous = {
+            let mut state = write_lock(&self.state);
+            state
+                .default_panes
+                .insert(key.tab_id.clone(), key.pane_id.clone());
+            state.rings.insert(key.clone(), Arc::clone(&ring));
+            state.channels.insert(key.clone(), channel)
+        };
+        if let Some(old_channel) = previous {
+            let _ = old_channel.events.send(StreamEvent::Closed {
+                stream_id: old_channel.stream_id,
+            });
+        }
         OutputSink {
             key,
             stream_id,
             ring,
+            events,
         }
+    }
+
+    pub fn set_snapshot_provider(
+        &self,
+        tab_id: &str,
+        pane_id: &str,
+        stream_id: u64,
+        provider: SnapshotProvider,
+    ) -> bool {
+        let key = TerminalKey::new(tab_id, pane_id);
+        let channel = read_lock(&self.state).channels.get(&key).cloned();
+        let Some(channel) = channel else {
+            return false;
+        };
+        if channel.stream_id != stream_id {
+            return false;
+        }
+        *write_lock(&channel.snapshot_provider) = Some(provider);
+        true
+    }
+
+    pub fn snapshot(
+        &self,
+        tab_id: &str,
+        pane_id: &str,
+        history_lines: usize,
+    ) -> Result<PaneSnapshot, ApiError> {
+        let key = TerminalKey::new(tab_id, pane_id);
+        let channel = read_lock(&self.state)
+            .channels
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found("terminal pane not found"))?;
+        let provider = read_lock(&channel.snapshot_provider)
+            .clone()
+            .ok_or_else(|| ApiError::not_found("终端快照尚未就绪"))?;
+        let history_lines = history_lines.min(MAX_SNAPSHOT_HISTORY_LINES);
+        provider(history_lines).ok_or_else(|| ApiError::not_found("终端快照不可用"))
+    }
+
+    pub fn subscribe(
+        &self,
+        tab_id: &str,
+        pane_id: &str,
+    ) -> Result<(u64, broadcast::Receiver<StreamEvent>), ApiError> {
+        let key = TerminalKey::new(tab_id, pane_id);
+        let channel = read_lock(&self.state)
+            .channels
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found("terminal pane not found"))?;
+        Ok((channel.stream_id, channel.events.subscribe()))
     }
 
     pub fn read(
@@ -416,29 +558,38 @@ impl OutputRegistry {
 
     pub fn end_stream(&self, tab_id: &str, pane_id: &str, stream_id: u64) -> bool {
         let key = TerminalKey::new(tab_id, pane_id);
-        let mut state = write_lock(&self.state);
-        let matches = state
-            .rings
-            .get(&key)
-            .is_some_and(|ring| mutex_lock(ring).stream_id() == stream_id);
-        if !matches {
-            return false;
-        }
-        state.rings.remove(&key);
-        if state.default_panes.get(tab_id).map(String::as_str) == Some(pane_id) {
-            let replacement = state
+        let removed_channel = {
+            let mut state = write_lock(&self.state);
+            let matches = state
                 .rings
-                .keys()
-                .find(|candidate| candidate.tab_id == tab_id)
-                .map(|candidate| candidate.pane_id.clone());
-            match replacement {
-                Some(replacement) => {
-                    state.default_panes.insert(tab_id.to_owned(), replacement);
-                }
-                None => {
-                    state.default_panes.remove(tab_id);
+                .get(&key)
+                .is_some_and(|ring| mutex_lock(ring).stream_id() == stream_id);
+            if !matches {
+                return false;
+            }
+            state.rings.remove(&key);
+            let channel = state.channels.remove(&key);
+            if state.default_panes.get(tab_id).map(String::as_str) == Some(pane_id) {
+                let replacement = state
+                    .rings
+                    .keys()
+                    .find(|candidate| candidate.tab_id == tab_id)
+                    .map(|candidate| candidate.pane_id.clone());
+                match replacement {
+                    Some(replacement) => {
+                        state.default_panes.insert(tab_id.to_owned(), replacement);
+                    }
+                    None => {
+                        state.default_panes.remove(tab_id);
+                    }
                 }
             }
+            channel
+        };
+        if let Some(channel) = removed_channel {
+            let _ = channel.events.send(StreamEvent::Closed {
+                stream_id: channel.stream_id,
+            });
         }
         true
     }
@@ -457,6 +608,7 @@ pub struct OutputSink {
     key: TerminalKey,
     stream_id: u64,
     ring: Arc<Mutex<OutputRing>>,
+    events: broadcast::Sender<StreamEvent>,
 }
 
 impl OutputSink {
@@ -469,10 +621,30 @@ impl OutputSink {
     }
 
     pub fn append(&self, data: &[u8]) {
-        let mut ring = mutex_lock(&self.ring);
-        if ring.stream_id() == self.stream_id {
-            ring.append(data);
+        if data.is_empty() {
+            return;
         }
+        let end_cursor = {
+            let mut ring = mutex_lock(&self.ring);
+            if ring.stream_id() != self.stream_id {
+                return;
+            }
+            ring.append(data);
+            ring.cursor_range().1
+        };
+        let _ = self.events.send(StreamEvent::Output {
+            stream_id: self.stream_id,
+            cursor: end_cursor,
+            data: data.to_vec(),
+        });
+    }
+
+    pub fn notify_resize(&self, cols: u16, rows: u16) {
+        let _ = self.events.send(StreamEvent::Resize {
+            stream_id: self.stream_id,
+            cols,
+            rows,
+        });
     }
 }
 

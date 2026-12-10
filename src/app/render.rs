@@ -349,6 +349,10 @@ impl App {
             );
             tab_rename_request = self.tab_rename_dialog.render(ctx);
             if active_settings_tab {
+                self.settings_panel.sync_remote_status(
+                    self.remote_controller.status_snapshot(),
+                    self.remote_controller.current_totp_setup(),
+                );
                 let width_before = self.settings_panel.sidebar_width();
                 settings_action = self.settings_panel.show_page(ctx);
                 let width_after = self.settings_panel.sidebar_width();
@@ -911,6 +915,7 @@ impl App {
         }
 
         self.apply_settings_panel_action(settings_action, &window);
+        self.apply_remote_panel_commands(&window);
         self.handle_recording_dialog_action(recording_dialog_action);
         if let Some((tab_id, _)) = active_playback.as_ref() {
             self.handle_playback_action(tab_id, playback_action);

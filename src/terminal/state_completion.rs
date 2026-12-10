@@ -300,6 +300,9 @@ impl TerminalState {
             self.output_bytes_since_user_input = self
                 .output_bytes_since_user_input
                 .saturating_add(data.len());
+            self.api_output_cursor = self
+                .api_output_cursor
+                .saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
         }
         self.refresh_terminal_reply_policy();
         self.begin_terminal_reply_batch();

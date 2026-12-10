@@ -41,6 +41,7 @@ mod network_detail;
 mod new_tab_selector;
 mod process_manager;
 mod recording;
+mod remote;
 mod remote_monitor;
 mod renderer;
 mod serial;
