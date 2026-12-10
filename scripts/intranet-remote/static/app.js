@@ -133,6 +133,11 @@ function handleUnauthorized(message = "登录已失效，请重新输入口令")
     cancelAnimationFrame(stageHeightFrame);
     stageHeightFrame = 0;
   }
+  clearTerminalInputBuffer();
+  serialScanGen += 1;
+  detectedSerialPorts = [];
+  selectedSerialPort = null;
+  if (serialForm) serialForm.hidden = true;
   pending = "";
   setDrawer(false);
   appView.style.display = "none";
@@ -200,66 +205,173 @@ function ensureTerminal() {
   });
   term.open(screenStage || screen);
   // disableStdin 让 xterm 不再把颜色、光标、型号查询的应答写进会话。
-  // 键盘和输入法在这里单独收下，只发送用户实际输入的内容。
-  // 桌面 keydown 和紧接着的 input 会带同一段文字，40ms 内的重复只发一次。
+  // 键盘和安卓输入法通过 shadow diff（termSyncedValue）增量同步，避免中途清空 textarea 触发安卓 InputConnection 失步重放。
   const field = term.textarea;
+  field.setAttribute("autocorrect", "off");
+  field.setAttribute("autocapitalize", "off");
+  field.setAttribute("autocomplete", "off");
+  field.setAttribute("spellcheck", "false");
+  field.setAttribute("enterkeyhint", "send");
+  field.setAttribute("data-gramm", "false");
   let lastComposition = 0;
-  let echoed = "";
-  let echoedAt = 0;
-  function sendUserText(text) {
+  let lastFallbackCommitText = "";
+  let lastFallbackCommitAt = 0;
+  termComposing = false;
+  termSyncedValue = "";
+
+  function sendDirect(text) {
     if (!text) return;
-    if (text === "\r" && performance.now() - lastComposition < 80) return;
-    const now = performance.now();
-    if (now - echoedAt < 40 && echoed.endsWith(text)) {
-      echoed = echoed.slice(0, -text.length);
-      return;
-    }
-    if (now - echoedAt > 40) echoed = "";
-    echoed = (echoed + text).slice(-128);
-    echoedAt = now;
     enqueue(text);
     revealCursor();
   }
+
+  function resetFieldBuffer() {
+    if (!field || termComposing) return;
+    if (field.value) field.value = "";
+    termSyncedValue = "";
+  }
+
+  function syncFieldDiff(forceReset = false) {
+    if (!field || termComposing) return false;
+    const rawNext = field.value || "";
+    const prevChars = Array.from(termSyncedValue);
+    const nextChars = Array.from(rawNext);
+    let prefix = 0;
+    const limit = Math.min(prevChars.length, nextChars.length);
+    while (prefix < limit && prevChars[prefix] === nextChars[prefix]) {
+      prefix += 1;
+    }
+    const delCount = prevChars.length - prefix;
+    const added = nextChars.slice(prefix).join("").replace(/\r\n/g, "\r").replace(/\n/g, "\r");
+    termSyncedValue = rawNext;
+    let payload = "";
+    if (delCount > 0) payload += "\u007f".repeat(delCount);
+    if (added) payload += added;
+    if (payload) {
+      sendDirect(payload);
+    }
+    if (forceReset || /[\s\r\n]$/.test(rawNext) || rawNext.length >= 64) {
+      resetFieldBuffer();
+    }
+    return payload.length > 0;
+  }
+
+  clearTerminalInputBuffer = resetFieldBuffer;
+
   term.attachCustomKeyEventHandler((event) => {
     if (event.type !== "keydown") return false;
-    if (event.isComposing || event.key === "Process" || event.keyCode === 229) return false;
+    if (event.isComposing || event.key === "Process" || event.keyCode === 229 || event.key === "Unidentified") {
+      return false;
+    }
     const data = encodeKey(event);
-    if (data != null) sendUserText(data);
+    if (data !== null && data !== undefined) {
+      if (data === "\r" && performance.now() - lastComposition < 80) {
+        event.preventDefault();
+        return false;
+      }
+      // 阻止默认插入，避免桌面端 keydown 与后续 input 对同一按键重复发送。
+      event.preventDefault();
+      if (field.value !== termSyncedValue) {
+        syncFieldDiff(false);
+      }
+      if (data === "\u007f") {
+        // 若阴影缓冲已有字符，一并裁掉末尾一字保持与终端同步。
+        if (termSyncedValue) {
+          const chars = Array.from(termSyncedValue);
+          chars.pop();
+          termSyncedValue = chars.join("");
+          field.value = termSyncedValue;
+        }
+        sendDirect("\u007f");
+      } else {
+        resetFieldBuffer();
+        sendDirect(data);
+      }
+    }
     return false;
   });
+
   field.addEventListener("compositionstart", () => {
+    termComposing = true;
     field.dataset.composing = "1";
     revealCursor();
   });
+
   field.addEventListener("compositionend", (event) => {
+    termComposing = false;
     delete field.dataset.composing;
     lastComposition = performance.now();
-    const text = event.data || field.value;
-    if (text) {
-      sendUserText(text);
-      field.value = "";
+    const committedData = (event.data || "").replace(/\r\n/g, "\r").replace(/\n/g, "\r");
+    if (field.value !== termSyncedValue) {
+      syncFieldDiff(false);
+      if (committedData) {
+        lastFallbackCommitText = committedData;
+        lastFallbackCommitAt = performance.now();
+      }
       return;
     }
-    setTimeout(() => {
-      if (!field.value) return;
-      sendUserText(field.value);
-      field.value = "";
-    }, 0);
+    // 少数定制键盘在 compositionend 时已先清空 field.value，仅在 event.data 携带提交文本。
+    if (committedData && !termSyncedValue) {
+      lastFallbackCommitText = committedData;
+      lastFallbackCommitAt = performance.now();
+      sendDirect(committedData);
+    }
   });
+
   field.addEventListener("input", (event) => {
-    if (field.dataset.composing) return;
     const type = event.inputType || "";
-    if (type === "insertCompositionText" || type === "deleteCompositionText") return;
-    if (type === "deleteContentBackward") sendUserText("\u007f");
-    else if (type === "insertLineBreak" || type === "insertParagraph") sendUserText("\r");
-    else if (
-      type === "insertText"
-      || type === "insertFromPaste"
-      || type === "insertReplacementText"
-      || type === "insertFromDrop"
-      || type === ""
-    ) sendUserText(event.data || "");
-    if (!field.dataset.composing) field.value = "";
+    if (termComposing || field.dataset.composing || type === "insertCompositionText" || type === "deleteCompositionText") {
+      return;
+    }
+    if (type === "insertLineBreak" || type === "insertParagraph") {
+      const endsWithBreak = /[\r\n]$/.test(field.value || "");
+      syncFieldDiff(true);
+      if (!endsWithBreak) {
+        sendDirect("\r");
+      }
+      return;
+    }
+    if (type === "deleteContentBackward") {
+      if (termSyncedValue.length > 0 || field.value.length > 0) {
+        if (!syncFieldDiff(false)) {
+          sendDirect("\u007f");
+        }
+      } else {
+        sendDirect("\u007f");
+      }
+      return;
+    }
+    if (field.value !== termSyncedValue) {
+      syncFieldDiff(false);
+      return;
+    }
+    // field.value 非空且等于 termSyncedValue 时，说明内容已在 compositionend 同步过，忽略后续补发的 input。
+    if (field.value || termSyncedValue) {
+      return;
+    }
+    // 仅在 field.value 与 termSyncedValue 均为空时，处理“未写入 textarea、仅通过 event.data 传值”的键盘路径。
+    const rawData = (event.data || "").replace(/\r\n/g, "\r").replace(/\n/g, "\r");
+    if (
+      rawData
+      && (
+        type === "insertText"
+        || type === "insertFromPaste"
+        || type === "insertFromDrop"
+        || type === ""
+      )
+    ) {
+      if (rawData === lastFallbackCommitText && performance.now() - lastFallbackCommitAt < 200) {
+        lastFallbackCommitText = "";
+        return;
+      }
+      sendDirect(rawData);
+    }
+  });
+
+  field.addEventListener("blur", () => {
+    termComposing = false;
+    delete field.dataset.composing;
+    resetFieldBuffer();
   });
   let mouseDownPos = null;
   screen.addEventListener("mousedown", (event) => {
@@ -291,7 +403,8 @@ function ensureTerminal() {
     const text = event.clipboardData && event.clipboardData.getData("text");
     if (!text) return;
     event.preventDefault();
-    sendUserText(text);
+    resetFieldBuffer();
+    sendDirect(text);
   });
   fitRows();
   term.focus();
@@ -300,6 +413,9 @@ function ensureTerminal() {
 let stickToBottom = true;
 let touchMomentumFrame = 0;
 let stageHeightFrame = 0;
+let termComposing = false;
+let termSyncedValue = "";
+let clearTerminalInputBuffer = () => {};
 const MIN_ADAPTIVE_ROWS = 4;
 
 function cellHeightPx() {
@@ -930,6 +1046,7 @@ async function selectPane(tabId, paneId) {
     if (gen !== generation) return;
     cursor = null;
     streamId = null;
+    clearTerminalInputBuffer();
     term.reset();
     syncStageWidth();
     syncStageHeight();
@@ -1406,6 +1523,7 @@ for (const [label, data] of KEYS) {
   };
 
   const triggerKey = () => {
+    clearTerminalInputBuffer();
     enqueue(data);
     revealCursor();
   };
@@ -1502,6 +1620,7 @@ function injectSymbol(symbol) {
     target.dispatchEvent(new Event("input", { bubbles: true }));
     return;
   }
+  clearTerminalInputBuffer();
   enqueue(symbol);
   revealCursor();
 }
@@ -1604,10 +1723,210 @@ document.querySelector("#open-local").addEventListener("click", () => {
   }).catch((error) => setStatus(error.message));
 });
 
+const openSerialButton = document.querySelector("#open-serial");
+const serialForm = document.querySelector("#serial-form");
+const serialPortsList = document.querySelector("#serial-ports");
+const serialDeviceInput = document.querySelector("#serial-device");
+const serialBaudSelect = document.querySelector("#serial-baud");
+const serialErrorLine = document.querySelector("#serial-error");
+const serialRefreshButton = document.querySelector("#serial-refresh");
+const serialCancelButton = document.querySelector("#serial-cancel");
+const serialSubmitButton = serialForm ? serialForm.querySelector("button[type='submit']") : null;
+let detectedSerialPorts = [];
+let selectedSerialPort = null;
+let serialScanGen = 0;
+let serialSubmitting = false;
+
 document.querySelector("#open-ssh").addEventListener("click", () => {
+  if (serialForm) serialForm.hidden = true;
   document.querySelector("#ssh-form").hidden = false;
   document.querySelector("#ssh-host").focus();
 });
+
+function highlightSelectedSerialPort() {
+  if (!serialPortsList) return;
+  const currentPath = serialDeviceInput ? serialDeviceInput.value.trim() : "";
+  for (const button of serialPortsList.querySelectorAll("button.serial-port-btn")) {
+    button.classList.toggle("on", button.dataset.path === currentPath);
+  }
+}
+
+function renderSerialPorts(ports) {
+  if (!serialPortsList) return;
+  serialPortsList.replaceChildren();
+  if (!Array.isArray(ports) || ports.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "saved-empty";
+    empty.textContent = "未检测到串口设备，插线后点刷新或直接手填设备路径";
+    serialPortsList.append(empty);
+    return;
+  }
+  for (const port of ports) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "serial-port-btn";
+    button.dataset.path = port.path || "";
+
+    const title = document.createElement("span");
+    title.className = "serial-port-title";
+    const headline = port.model && port.model !== port.label
+      ? `${port.label || port.path} · ${port.model}`
+      : (port.label || port.path);
+    title.textContent = headline;
+
+    const metaParts = [];
+    if (port.vid_pid) metaParts.push(port.vid_pid);
+    if (port.serial_number) metaParts.push(`SN:${port.serial_number}`);
+    if (port.usb_interface) metaParts.push(`IF:${port.usb_interface}`);
+    if (port.path && port.path !== port.label) metaParts.push(port.path);
+
+    const meta = document.createElement("span");
+    meta.className = "serial-port-meta";
+    meta.textContent = metaParts.join(" · ") || (port.port_type || "串口设备");
+
+    const adbIds = Array.isArray(port.adb_siblings)
+      ? port.adb_siblings.map((item) => item.serial).filter(Boolean).join(", ")
+      : "";
+    button.title = adbIds ? `${headline}\n${meta.textContent}\nADB: ${adbIds}` : `${headline}\n${meta.textContent}`;
+    button.append(title, meta);
+    if (adbIds) {
+      const adbLine = document.createElement("span");
+      adbLine.className = "serial-port-adb";
+      adbLine.textContent = `ADB: ${adbIds}`;
+      button.append(adbLine);
+    }
+    button.addEventListener("click", () => {
+      selectedSerialPort = port;
+      if (serialDeviceInput) serialDeviceInput.value = port.path || "";
+      if (serialErrorLine) serialErrorLine.textContent = "";
+      highlightSelectedSerialPort();
+    });
+    serialPortsList.append(button);
+  }
+  highlightSelectedSerialPort();
+}
+
+async function loadSerialPorts() {
+  if (!serialPortsList) return;
+  serialScanGen += 1;
+  const scanGen = serialScanGen;
+  if (serialErrorLine) serialErrorLine.textContent = "";
+  serialPortsList.replaceChildren();
+  const loading = document.createElement("div");
+  loading.className = "saved-empty";
+  loading.textContent = "正在扫描本机串口设备…";
+  serialPortsList.append(loading);
+  try {
+    const payload = await api("/api/v1/tabs/serial");
+    if (scanGen !== serialScanGen || appView.style.display === "none") return;
+    detectedSerialPorts = Array.isArray(payload && payload.ports) ? payload.ports : [];
+    if (serialBaudSelect && Array.isArray(payload && payload.baud_rates) && payload.baud_rates.length > 0) {
+      const prevBaud = Number(serialBaudSelect.value) || Number(payload.default_baud_rate) || 115200;
+      serialBaudSelect.replaceChildren();
+      for (const rate of payload.baud_rates) {
+        const option = document.createElement("option");
+        option.value = String(rate);
+        option.textContent = String(rate);
+        if (rate === prevBaud) option.selected = true;
+        serialBaudSelect.append(option);
+      }
+    }
+    if (selectedSerialPort) {
+      selectedSerialPort = detectedSerialPorts.find((p) => p.path === selectedSerialPort.path) || null;
+    }
+    if (!selectedSerialPort && serialDeviceInput && !serialDeviceInput.value.trim() && detectedSerialPorts.length === 1) {
+      selectedSerialPort = detectedSerialPorts[0];
+      serialDeviceInput.value = selectedSerialPort.path || "";
+    }
+    renderSerialPorts(detectedSerialPorts);
+  } catch (error) {
+    if (scanGen !== serialScanGen) return;
+    detectedSerialPorts = [];
+    renderSerialPorts([]);
+    if (serialErrorLine && error.status !== 401) {
+      serialErrorLine.textContent = error.message;
+    }
+  }
+}
+
+if (openSerialButton && serialForm) {
+  openSerialButton.addEventListener("click", () => {
+    document.querySelector("#ssh-form").hidden = true;
+    const willShow = serialForm.hidden;
+    serialForm.hidden = !willShow;
+    if (willShow) {
+      loadSerialPorts().catch((error) => {
+        if (error.status !== 401) setStatus(error.message);
+      });
+    }
+  });
+}
+
+if (serialRefreshButton) {
+  serialRefreshButton.addEventListener("click", () => {
+    loadSerialPorts().catch((error) => {
+      if (error.status !== 401) setStatus(error.message);
+    });
+  });
+}
+
+if (serialCancelButton && serialForm) {
+  serialCancelButton.addEventListener("click", () => {
+    serialForm.hidden = true;
+    if (serialErrorLine) serialErrorLine.textContent = "";
+  });
+}
+
+if (serialDeviceInput) {
+  serialDeviceInput.addEventListener("input", () => {
+    const val = serialDeviceInput.value.trim();
+    selectedSerialPort = detectedSerialPorts.find((p) => p.path === val) || null;
+    highlightSelectedSerialPort();
+  });
+}
+
+if (serialForm) {
+  serialForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (serialSubmitting) return;
+    if (serialErrorLine) serialErrorLine.textContent = "";
+    const device = serialDeviceInput ? serialDeviceInput.value.trim() : "";
+    if (!device) {
+      if (serialErrorLine) serialErrorLine.textContent = "请先选择或输入串口设备路径";
+      return;
+    }
+    const baudRate = Number(serialBaudSelect ? serialBaudSelect.value : 115200) || 115200;
+    const body = { device, baud_rate: baudRate };
+    if (selectedSerialPort && selectedSerialPort.path === device) {
+      if (selectedSerialPort.model) body.display_name = selectedSerialPort.model;
+      if (typeof selectedSerialPort.vid === "number") body.vid = selectedSerialPort.vid;
+      if (typeof selectedSerialPort.pid === "number") body.pid = selectedSerialPort.pid;
+      if (selectedSerialPort.serial_number) body.serial_number = selectedSerialPort.serial_number;
+      if (selectedSerialPort.usb_interface) body.usb_interface = selectedSerialPort.usb_interface;
+    }
+    serialSubmitting = true;
+    if (serialSubmitButton) serialSubmitButton.disabled = true;
+    setStatus(`正在打开串口 ${device} (${baudRate})…`);
+    try {
+      const opened = await api("/api/v1/tabs/serial", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      serialForm.hidden = true;
+      await refreshTabs();
+      await selectOpened(opened.id);
+    } catch (serialError) {
+      if (serialErrorLine && serialError.status !== 401) {
+        serialErrorLine.textContent = serialError.message;
+      }
+      if (serialError.status !== 401) setStatus(serialError.message);
+    } finally {
+      serialSubmitting = false;
+      if (serialSubmitButton) serialSubmitButton.disabled = false;
+    }
+  });
+}
 
 document.querySelector("#saved-filter").addEventListener("input", renderSaved);
 

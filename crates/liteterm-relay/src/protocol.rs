@@ -49,6 +49,7 @@ pub fn is_allowed_remote_path(path: &str) -> bool {
             | "/api/v1/tabs"
             | "/api/v1/tabs/local"
             | "/api/v1/tabs/ssh"
+            | "/api/v1/tabs/serial"
             | "/api/v1/saved-ssh"
             | "/api/v1/saved-ssh/open"
     ) {

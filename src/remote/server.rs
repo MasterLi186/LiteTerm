@@ -111,6 +111,10 @@ pub fn build_remote_router(state: RemoteAppState) -> Router {
         .route("/api/v1/tabs", get(list_tabs))
         .route("/api/v1/tabs/local", post(open_local))
         .route("/api/v1/tabs/ssh", post(open_ssh))
+        .route(
+            "/api/v1/tabs/serial",
+            get(list_serial_ports).post(open_serial),
+        )
         .route("/api/v1/tabs/{id}", delete(close_tab))
         .route("/api/v1/tabs/{id}/read", get(read_tab))
         .route("/api/v1/tabs/{id}/write", post(write_tab))
@@ -683,6 +687,100 @@ async fn open_ssh(State(state): State<RemoteAppState>, headers: HeaderMap, body:
         Err(resp) => return resp,
     };
     match state.bridge.call(api::ApiOperation::OpenSsh(request)).await {
+        Ok(api::ApiReply::Opened(tab)) => json_ok(serde_json::json!({
+            "id": tab.id,
+            "label": tab.label,
+        })),
+        Ok(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unexpected_reply",
+            "主线程返回了不匹配的响应",
+        ),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn list_serial_ports(State(state): State<RemoteAppState>, headers: HeaderMap) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Unauthorized");
+    }
+    let scanned = tokio::task::spawn_blocking(crate::serial::list_ports).await;
+    let ports = match scanned {
+        Ok(Ok(ports)) => ports,
+        Ok(Err(error)) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "serial_scan_failed",
+                error,
+            );
+        }
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "serial_scan_failed",
+                "扫描串口设备任务失败",
+            );
+        }
+    };
+    let items: Vec<serde_json::Value> = ports
+        .into_iter()
+        .map(|port| {
+            let label = port.device_label();
+            let model = port.display_model();
+            let vid_pid = port.vid_pid();
+            let usb_interface = port.interface_number().map(str::to_string);
+            let adb_siblings: Vec<serde_json::Value> = port
+                .adb_siblings
+                .into_iter()
+                .map(|sib| {
+                    serde_json::json!({
+                        "serial": sib.serial,
+                        "product": sib.product,
+                        "manufacturer": sib.manufacturer,
+                        "port": sib.port,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "path": port.path,
+                "label": label,
+                "model": model,
+                "port_type": port.port_type,
+                "vid": port.vid,
+                "pid": port.pid,
+                "vid_pid": vid_pid,
+                "serial_number": port.serial_number,
+                "usb_path": port.usb_path,
+                "usb_speed": port.usb_speed,
+                "usb_interface": usb_interface,
+                "adb_siblings": adb_siblings,
+            })
+        })
+        .collect();
+    json_ok(serde_json::json!({
+        "ports": items,
+        "baud_rates": crate::serial::BAUD_RATES,
+        "default_baud_rate": crate::serial::DEFAULT_BAUD_RATE,
+    }))
+}
+
+async fn open_serial(
+    State(state): State<RemoteAppState>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Unauthorized");
+    }
+    let request: api::OpenSerialRequest = match read_json_body(body).await {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    match state
+        .bridge
+        .call(api::ApiOperation::OpenSerial(request))
+        .await
+    {
         Ok(api::ApiReply::Opened(tab)) => json_ok(serde_json::json!({
             "id": tab.id,
             "label": tab.label,

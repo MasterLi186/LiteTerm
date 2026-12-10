@@ -80,6 +80,27 @@ fn default_ssh_port() -> u16 {
     22
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct OpenSerialRequest {
+    pub device: String,
+    #[serde(default = "default_serial_baud_rate")]
+    pub baud_rate: u32,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub vid: Option<u16>,
+    #[serde(default)]
+    pub pid: Option<u16>,
+    #[serde(default)]
+    pub serial_number: Option<String>,
+    #[serde(default)]
+    pub usb_interface: Option<String>,
+}
+
+fn default_serial_baud_rate() -> u32 {
+    115_200
+}
+
 impl fmt::Debug for OpenSshRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenSshRequest")
@@ -134,6 +155,7 @@ pub enum ApiOperation {
     ListTabs,
     OpenLocal(OpenLocalRequest),
     OpenSsh(OpenSshRequest),
+    OpenSerial(OpenSerialRequest),
     Focus {
         tab_id: String,
         pane_id: Option<String>,
@@ -158,6 +180,7 @@ impl fmt::Debug for ApiOperation {
             Self::ListTabs => f.write_str("ListTabs"),
             Self::OpenLocal(request) => f.debug_tuple("OpenLocal").field(request).finish(),
             Self::OpenSsh(request) => f.debug_tuple("OpenSsh").field(request).finish(),
+            Self::OpenSerial(request) => f.debug_tuple("OpenSerial").field(request).finish(),
             Self::Focus { tab_id, pane_id } => f
                 .debug_struct("Focus")
                 .field("tab_id", tab_id)
@@ -503,9 +526,9 @@ mod tests {
                     .expect("test call must be current");
                 let reply = match operation {
                     ApiOperation::ListTabs => ApiReply::Tabs(vec![tab()]),
-                    ApiOperation::OpenLocal(_) | ApiOperation::OpenSsh(_) => {
-                        ApiReply::Opened(tab())
-                    }
+                    ApiOperation::OpenLocal(_)
+                    | ApiOperation::OpenSsh(_)
+                    | ApiOperation::OpenSerial(_) => ApiReply::Opened(tab()),
                     ApiOperation::Focus { .. } => ApiReply::Focused {
                         tab_id: "tab-1".into(),
                         pane_id: "pane-1".into(),

@@ -64,6 +64,58 @@ pub(crate) fn validate_api_shell_path(shell: &str) -> Result<(), api::ApiError> 
     Ok(())
 }
 
+pub(crate) fn validate_api_serial_device(device: &str) -> Result<String, api::ApiError> {
+    validate_api_text(device, "device", 255)?;
+    let trimmed = device.trim();
+    if trimmed.contains("..") {
+        return Err(api::ApiError::bad_request("串口设备路径包含非法片段"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if !trimmed.starts_with("/dev/") || trimmed.len() <= "/dev/".len() {
+            return Err(api::ApiError::bad_request(
+                "串口设备路径必须位于 /dev/ 下（如 /dev/ttyUSB0）",
+            ));
+        }
+        let canonical = std::fs::canonicalize(trimmed).map_err(|_| {
+            api::ApiError::bad_request(format!("串口设备不存在或不可访问：{trimmed}"))
+        })?;
+        let canonical_str = canonical
+            .to_str()
+            .ok_or_else(|| api::ApiError::bad_request("串口设备路径包含无效字符"))?;
+        let allowed_prefix = canonical_str.starts_with("/dev/tty")
+            || canonical_str.starts_with("/dev/cu.")
+            || canonical_str.starts_with("/dev/rfcomm")
+            || canonical_str.starts_with("/dev/pts/");
+        if !allowed_prefix {
+            return Err(api::ApiError::bad_request(format!(
+                "目标路径不是受支持的串口设备：{trimmed}"
+            )));
+        }
+        let metadata = std::fs::metadata(&canonical).map_err(|_| {
+            api::ApiError::bad_request(format!("串口设备不存在或不可访问：{trimmed}"))
+        })?;
+        if !metadata.file_type().is_char_device() {
+            return Err(api::ApiError::bad_request(format!(
+                "目标路径不是字符串口设备：{trimmed}"
+            )));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let upper = trimmed.to_ascii_uppercase();
+        let com = upper.strip_prefix(r"\\.\").unwrap_or(&upper);
+        let digits = com.strip_prefix("COM").unwrap_or("");
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(api::ApiError::bad_request(
+                "Windows 串口设备名称必须为 COM 端口（如 COM3）",
+            ));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
 pub(crate) fn api_internal(message: &'static str) -> api::ApiError {
     api::ApiError::new(
         axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -299,6 +351,53 @@ impl App {
                         .find_by_id(&tab_id)
                         .map(|index| api_tab_dto(&self.tab_manager.tabs[index]))
                         .ok_or_else(|| api_internal("SSH 标签初始化失败"))?;
+                    Ok(api::ApiReply::Opened(dto))
+                })
+            }
+            api::ApiOperation::OpenSerial(request) => {
+                let validation = (|| {
+                    let device = validate_api_serial_device(&request.device)?;
+                    let clean_opt = |opt: Option<String>,
+                                     field: &'static str,
+                                     max_bytes: usize|
+                     -> Result<Option<String>, api::ApiError> {
+                        match opt {
+                            Some(value) if !value.trim().is_empty() => {
+                                validate_api_text(&value, field, max_bytes)?;
+                                Ok(Some(value.trim().to_string()))
+                            }
+                            _ => Ok(None),
+                        }
+                    };
+                    let display_name = clean_opt(request.display_name, "display_name", 128)?
+                        .unwrap_or_else(|| device.clone());
+                    let serial_number = clean_opt(request.serial_number, "serial_number", 128)?;
+                    let usb_interface = clean_opt(request.usb_interface, "usb_interface", 64)?;
+                    let spec = serial::SerialSpec {
+                        device,
+                        display_name,
+                        vid: request.vid,
+                        pid: request.pid,
+                        serial_number,
+                        usb_interface,
+                        baud_rate: request.baud_rate,
+                    };
+                    spec.validate().map_err(api::ApiError::bad_request)?;
+                    Ok(spec)
+                })();
+                validation.and_then(|spec| {
+                    if response.is_expired() {
+                        return Err(api::ApiError::timeout());
+                    }
+                    self.prepare_for_active_tab_change();
+                    let plan = self.tab_manager.new_serial_placeholder(spec);
+                    let tab_id = plan.tab_id.clone();
+                    self.spawn_serial_open(plan);
+                    let dto = self
+                        .tab_manager
+                        .find_by_id(&tab_id)
+                        .map(|index| api_tab_dto(&self.tab_manager.tabs[index]))
+                        .ok_or_else(|| api_internal("串口标签初始化失败"))?;
                     Ok(api::ApiReply::Opened(dto))
                 })
             }

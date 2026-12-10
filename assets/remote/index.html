@@ -183,6 +183,80 @@
     #ssh-form[hidden] { display: none; }
     #ssh-form input { width: 100%; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--line); background: #101218; }
     #ssh-error { color: var(--danger); min-height: 1.2em; margin: 0; }
+    #serial-form {
+      display: grid;
+      gap: 6px;
+      margin-bottom: 10px;
+      padding: 8px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: #14171f;
+    }
+    #serial-form[hidden] { display: none; }
+    #serial-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      font-size: 13px;
+    }
+    #serial-ports {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      max-height: 180px;
+      overflow: auto;
+    }
+    .serial-port-btn {
+      display: grid;
+      gap: 2px;
+      width: 100%;
+      text-align: left;
+      padding: 6px 8px;
+      background: #101218;
+    }
+    .serial-port-btn.on {
+      border-color: var(--accent);
+      background: #3a3124;
+    }
+    .serial-port-title {
+      font-weight: 600;
+      font-size: 13px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .serial-port-meta {
+      font-size: 11.5px;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .serial-port-adb {
+      font-size: 11.5px;
+      color: var(--accent);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    #serial-device, #serial-baud {
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--line);
+      background: #101218;
+      color: var(--text);
+    }
+    #serial-device { width: 100%; }
+    #serial-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+    #serial-row label { flex: 1; min-width: 120px; }
+    #serial-baud { flex: 1; min-width: 84px; font: inherit; }
+    #serial-error { color: var(--danger); min-height: 1.2em; margin: 0; font-size: 12px; }
     #tabs { display: flex; flex-direction: column; gap: 8px; }
     .tab-block { display: flex; flex-direction: column; gap: 4px; }
     .tab-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; }
@@ -502,6 +576,7 @@
         <div id="tab-actions">
           <button id="open-local" type="button">本地终端</button>
           <button id="open-ssh" type="button">SSH</button>
+          <button id="open-serial" type="button">串口</button>
           <button id="close-current" type="button">关闭当前</button>
         </div>
         <input id="saved-filter" placeholder="筛选已保存的 SSH" autocomplete="off">
@@ -516,6 +591,31 @@
             <button id="ssh-cancel" type="button">取消</button>
           </div>
           <p id="ssh-error"></p>
+        </form>
+        <form id="serial-form" hidden>
+          <div id="serial-head">
+            <strong>打开串口设备</strong>
+            <button id="serial-refresh" type="button">刷新</button>
+          </div>
+          <div id="serial-ports"></div>
+          <input id="serial-device" placeholder="设备路径，如 /dev/ttyUSB0 或 COM3" autocomplete="off" required>
+          <div id="serial-row">
+            <label>波特率
+              <select id="serial-baud" aria-label="波特率">
+                <option value="9600">9600</option>
+                <option value="19200">19200</option>
+                <option value="38400">38400</option>
+                <option value="57600">57600</option>
+                <option value="115200" selected>115200</option>
+                <option value="230400">230400</option>
+                <option value="460800">460800</option>
+                <option value="921600">921600</option>
+              </select>
+            </label>
+            <button type="submit">连接</button>
+            <button id="serial-cancel" type="button">取消</button>
+          </div>
+          <p id="serial-error"></p>
         </form>
         <div class="section-split" role="separator">已打开的标签</div>
         <div id="tabs"></div>
@@ -559,6 +659,6 @@
     </footer>
   </section>
   <script src="./xterm.js"></script>
-  <script src="./app.js?v=26"></script>
+  <script src="./app.js?v=29"></script>
 </body>
 </html>
