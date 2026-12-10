@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::Mutex,
@@ -10,6 +10,7 @@ use std::{
 };
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use fs2::FileExt;
 use liteterm_native_api::relay_protocol::{
     derive_device_id, derive_ed25519_public_key, sign_relay_challenge,
 };
@@ -21,6 +22,7 @@ use subtle::ConstantTimeEq;
 
 pub const REMOTE_AUTH_FILE_NAME: &str = "remote-auth.json";
 pub const DEVICE_KEY_FILE_NAME: &str = "remote-device.key";
+pub const MAX_DEVICE_SLOTS: usize = 16;
 pub const PBKDF2_ITERATIONS: usize = 200_000;
 pub const MIN_PASSWORD_LEN: usize = 10;
 const TOTP_PERIOD: u64 = 30;
@@ -118,47 +120,145 @@ fn random_urlsafe(byte_len: usize) -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Ed25519 设备身份（免注册永久固定公网地址底座）
+// Ed25519 设备身份（多实例跨进程文件锁槽位，每窗口拥有独立永久固定公网地址）
 // ---------------------------------------------------------------------------
 
+fn device_slot_paths(config_dir: &Path, slot: usize) -> (PathBuf, PathBuf) {
+    if slot <= 1 {
+        (
+            config_dir.join("remote-device.lock"),
+            config_dir.join(DEVICE_KEY_FILE_NAME),
+        )
+    } else {
+        (
+            config_dir.join(format!("remote-device-{slot}.lock")),
+            config_dir.join(format!("remote-device-{slot}.key")),
+        )
+    }
+}
+
+fn is_lock_contended(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock
+        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+}
+
+fn try_acquire_slot_lock(lock_path: &Path) -> io::Result<Option<File>> {
+    if let Ok(meta) = fs::symlink_metadata(lock_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("设备槽位锁文件不是普通文件: {}", lock_path.display()),
+            ));
+        }
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(lock_path)?;
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(Some(file)),
+        Err(error) if is_lock_contended(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn generate_ephemeral_keypair() -> Result<([u8; 32], [u8; 32], String), String> {
+    let mut private_key_raw = [0_u8; 32];
+    rand_bytes(&mut private_key_raw)
+        .map_err(|error| format!("生成 Ed25519 设备密钥失败: {error}"))?;
+    let public_key_raw = derive_ed25519_public_key(&private_key_raw);
+    let device_id = derive_device_id(&public_key_raw);
+    Ok((private_key_raw, public_key_raw, device_id))
+}
+
+fn load_or_create_key_at(path: &Path) -> Result<([u8; 32], [u8; 32], String), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!("设备密钥路径不是普通文件: {}", path.display()));
+        }
+        let text =
+            fs::read_to_string(path).map_err(|error| format!("读取设备密钥失败: {error}"))?;
+        if let Ok(raw) = hex::decode(text.trim()) {
+            if let Ok(private_key_raw) = <[u8; 32]>::try_from(raw.as_slice()) {
+                let public_key_raw = derive_ed25519_public_key(&private_key_raw);
+                let device_id = derive_device_id(&public_key_raw);
+                return Ok((private_key_raw, public_key_raw, device_id));
+            }
+        }
+    }
+
+    let (private_key_raw, public_key_raw, device_id) = generate_ephemeral_keypair()?;
+    let hex_priv = hex::encode(private_key_raw);
+    atomic_write_private(path, hex_priv.as_bytes())
+        .map_err(|error| format!("保存设备密钥失败: {error}"))?;
+    Ok((private_key_raw, public_key_raw, device_id))
+}
+
 pub struct DeviceIdentity {
+    slot: Option<usize>,
     device_id: String,
     public_key_raw: [u8; 32],
     private_key_raw: [u8; 32],
+    _lock_file: Option<File>,
 }
 
 impl DeviceIdentity {
     pub fn load_or_create(config_dir: &Path) -> Result<Self, String> {
-        let path = config_dir.join(DEVICE_KEY_FILE_NAME);
-        if path.is_file() {
-            let text =
-                fs::read_to_string(&path).map_err(|error| format!("读取设备密钥失败: {error}"))?;
-            let raw = hex::decode(text.trim())
-                .map_err(|error| format!("解析设备密钥 hex 失败: {error}"))?;
-            if let Ok(private_key_raw) = <[u8; 32]>::try_from(raw.as_slice()) {
-                let public_key_raw = derive_ed25519_public_key(&private_key_raw);
-                let device_id = derive_device_id(&public_key_raw);
-                return Ok(Self {
-                    device_id,
-                    public_key_raw,
-                    private_key_raw,
-                });
+        ensure_private_dir(config_dir).map_err(|error| format!("创建远程配置目录失败: {error}"))?;
+
+        for slot in 1..=MAX_DEVICE_SLOTS {
+            let (lock_path, key_path) = device_slot_paths(config_dir, slot);
+            match try_acquire_slot_lock(&lock_path) {
+                Ok(Some(lock_file)) => {
+                    let (private_key_raw, public_key_raw, device_id) =
+                        load_or_create_key_at(&key_path)?;
+                    return Ok(Self {
+                        slot: Some(slot),
+                        device_id,
+                        public_key_raw,
+                        private_key_raw,
+                        _lock_file: Some(lock_file),
+                    });
+                }
+                Ok(None) => continue,
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                    return Err(error.to_string());
+                }
+                Err(_) if slot == 1 => {
+                    // 某些不支持文件锁的特殊文件系统回退到单槽位无锁加载，避免阻塞启动。
+                    let (private_key_raw, public_key_raw, device_id) =
+                        load_or_create_key_at(&key_path)?;
+                    return Ok(Self {
+                        slot: Some(1),
+                        device_id,
+                        public_key_raw,
+                        private_key_raw,
+                        _lock_file: None,
+                    });
+                }
+                Err(error) => {
+                    return Err(format!("获取设备槽位 #{slot} 文件锁失败: {error}"));
+                }
             }
         }
 
-        let mut private_key_raw = [0_u8; 32];
-        rand_bytes(&mut private_key_raw)
-            .map_err(|error| format!("生成 Ed25519 设备密钥失败: {error}"))?;
-        let public_key_raw = derive_ed25519_public_key(&private_key_raw);
-        let device_id = derive_device_id(&public_key_raw);
-        let hex_priv = hex::encode(private_key_raw);
-        atomic_write_private(&path, hex_priv.as_bytes())
-            .map_err(|error| format!("保存设备密钥失败: {error}"))?;
+        // 同时运行超过 MAX_DEVICE_SLOTS 个实例时，退化为纯内存临时身份，避免与已有实例冲突。
+        let (private_key_raw, public_key_raw, device_id) = generate_ephemeral_keypair()?;
         Ok(Self {
+            slot: None,
             device_id,
             public_key_raw,
             private_key_raw,
+            _lock_file: None,
         })
+    }
+
+    pub fn slot(&self) -> Option<usize> {
+        self.slot
     }
 
     pub fn device_id(&self) -> &str {

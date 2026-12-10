@@ -902,10 +902,15 @@ fn render_remote(ui: &mut egui::Ui, panel: &mut SettingsPanel, action: &mut Sett
                                 .color(RED),
                         );
                     } else {
+                        let slot_prefix = match status.device_slot {
+                            Some(slot) if slot > 1 => format!("实例 #{slot} · "),
+                            None if !status.device_id.is_empty() => "临时实例 · ".to_string(),
+                            _ => String::new(),
+                        };
                         let port_str = status
                             .bound_port
-                            .map(|p| format!("端口 {p}"))
-                            .unwrap_or_else(|| "运行中".to_string());
+                            .map(|p| format!("{slot_prefix}端口 {p}"))
+                            .unwrap_or_else(|| format!("{slot_prefix}运行中"));
                         let relay_tag = if status.relay_enabled {
                             format!(" · {}", status.relay_state)
                         } else {
@@ -1361,32 +1366,45 @@ fn render_remote(ui: &mut egui::Ui, panel: &mut SettingsPanel, action: &mut Sett
                 divider(ui);
             }
 
-            value_row(
-                ui,
-                "设备固定 ID",
-                "基于本机 Ed25519 私钥生成，无需注册账号，重连不换地址",
-                |ui| {
-                    let device_id = if status.device_id.is_empty() {
-                        "（未生成）".to_string()
-                    } else {
-                        status.device_id.clone()
-                    };
-                    if !status.device_id.is_empty()
-                        && ui.add(remote_action_button("复制", false)).clicked()
-                    {
-                        panel.remote_commands.push(RemotePanelCommand::CopyText {
-                            label: "设备 ID".into(),
-                            text: status.device_id.clone(),
-                        });
-                    }
+            let device_id_desc = match status.device_slot {
+                Some(slot) if slot > 1 => format!(
+                    "多开窗口自动分配独立槽位密钥（实例 #{slot}），与其它窗口各自拥有独立公网地址、互不覆盖"
+                ),
+                None if !status.device_id.is_empty() => {
+                    "同时运行窗口超过槽位上限，当前使用临时身份（仅本次运行有效）".to_string()
+                }
+                _ => "基于本机 Ed25519 私钥生成，无需注册账号，重连不换地址".to_string(),
+            };
+            value_row(ui, "设备固定 ID", &device_id_desc, |ui| {
+                let device_id = if status.device_id.is_empty() {
+                    "（未生成）".to_string()
+                } else {
+                    status.device_id.clone()
+                };
+                if !status.device_id.is_empty()
+                    && ui.add(remote_action_button("复制", false)).clicked()
+                {
+                    panel.remote_commands.push(RemotePanelCommand::CopyText {
+                        label: "设备 ID".into(),
+                        text: status.device_id.clone(),
+                    });
+                }
+                if let Some(slot) = status.device_slot.filter(|&s| s > 1) {
                     ui.label(
-                        egui::RichText::new(device_id)
-                            .monospace()
-                            .size(13.0)
-                            .color(CYAN),
+                        egui::RichText::new(format!("实例 #{slot}"))
+                            .size(11.5)
+                            .color(AMBER),
                     );
-                },
-            );
+                } else if status.device_slot.is_none() && !status.device_id.is_empty() {
+                    ui.label(egui::RichText::new("临时").size(11.5).color(AMBER));
+                }
+                ui.label(
+                    egui::RichText::new(device_id)
+                        .monospace()
+                        .size(13.0)
+                        .color(CYAN),
+                );
+            });
 
             divider(ui);
 

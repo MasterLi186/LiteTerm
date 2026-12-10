@@ -60,6 +60,8 @@ pub struct RemoteAppState {
     pub outputs: api::OutputRegistry,
     pub public_mode: bool,
     pub local_port: u16,
+    pub device_id: String,
+    pub device_slot: Option<usize>,
     pub active_ws: Arc<AtomicUsize>,
 }
 
@@ -555,6 +557,8 @@ async fn meta(State(state): State<RemoteAppState>, headers: HeaderMap) -> Respon
     let current = serde_json::json!({
         "pid": pid,
         "port": state.local_port,
+        "device_id": state.device_id,
+        "slot": state.device_slot,
         "instance": "builtin",
         "active": true,
     });

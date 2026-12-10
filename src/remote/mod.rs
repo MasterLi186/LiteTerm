@@ -34,6 +34,7 @@ pub struct RemoteStatusSnapshot {
     pub bind_lan: bool,
     pub local_urls: Vec<String>,
     pub device_id: String,
+    pub device_slot: Option<usize>,
     pub relay_enabled: bool,
     pub relay_state: String,
     pub public_url: Option<String>,
@@ -218,6 +219,7 @@ impl RemoteController {
                 .as_ref()
                 .map(|id| id.device_id().to_string())
                 .unwrap_or_default(),
+            device_slot: self.identity.as_ref().and_then(|id| id.slot()),
             relay_enabled: self.applied.relay_enabled,
             relay_state,
             public_url,
@@ -283,6 +285,11 @@ impl RemoteController {
                         outputs,
                         public_mode: !bind_lan && settings.relay_enabled,
                         local_port: actual_port,
+                        device_id: identity
+                            .as_ref()
+                            .map(|id| id.device_id().to_string())
+                            .unwrap_or_default(),
+                        device_slot: identity.as_ref().and_then(|id| id.slot()),
                         active_ws: Arc::new(AtomicUsize::new(0)),
                     };
                     let router = build_remote_router(app_state.clone());

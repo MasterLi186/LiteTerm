@@ -16,6 +16,7 @@ Active product code lives in `src/` at the repository root, using Rust, winit, w
 - `./run-native.sh` launches the debug product. If its binary is missing or stale, it runs the same native cargo build; it never creates a `.deb` installer.
 - `./build.sh` is the no-argument local Debian packaging entrypoint. It builds the locked release binary and creates `dist/installers/LiteTerm-Native_<版本>_<架构>.deb`; it does not run automated tests.
 - `node scripts/generate-themes.mjs` regenerates `src/themes_generated.rs` from `assets/themes.ts`. Never hand-edit the generated file.
+- Prefer `rg` (ripgrep) over `grep` for searching codebase contents and files; fall back to `ag` or `grep` only when `rg` is unavailable.
 
 ## Coding Style & Naming Conventions
 
