@@ -19,6 +19,7 @@ const promptSend = document.querySelector("#prompt-send");
 const promptPaste = document.querySelector("#prompt-paste");
 const jumpBottom = document.querySelector("#jump-bottom");
 const keys = document.querySelector("#keys");
+const symbolsBar = document.querySelector("#symbols");
 
 const KEYS = [
   ["Esc", "\u001b"],
@@ -37,6 +38,12 @@ const KEYS = [
   ["Ctrl+D", "\u0004"],
   ["Ctrl+Z", "\u001a"],
   ["Ctrl+L", "\u000c"],
+];
+
+const SYMBOLS = [
+  "/", "-", "_", "@", ":", "=", "+", "~", ".", "|",
+  ">", "<", "*", "$", "&", "\"", "'", "`", "\\", "?",
+  "#", ";", "(", ")", "[", "]", "{", "}",
 ];
 
 let term = null;
@@ -121,6 +128,10 @@ function handleUnauthorized(message = "登录已失效，请重新输入口令")
   if (flushTimer) {
     clearTimeout(flushTimer);
     flushTimer = null;
+  }
+  if (stageHeightFrame) {
+    cancelAnimationFrame(stageHeightFrame);
+    stageHeightFrame = 0;
   }
   pending = "";
   setDrawer(false);
@@ -264,6 +275,9 @@ function ensureTerminal() {
     }
   });
   installTouchScroll();
+  term.onScroll(() => {
+    scheduleStageHeightSync();
+  });
   const viewport = term.element && term.element.querySelector(".xterm-viewport");
   if (viewport) {
     viewport.addEventListener("wheel", () => {
@@ -285,6 +299,8 @@ function ensureTerminal() {
 
 let stickToBottom = true;
 let touchMomentumFrame = 0;
+let stageHeightFrame = 0;
+const MIN_ADAPTIVE_ROWS = 4;
 
 function cellHeightPx() {
   const cell = term && term._core && term._core._renderService && term._core._renderService.dimensions.css.cell;
@@ -294,6 +310,14 @@ function cellHeightPx() {
 function cellWidthPx() {
   const cell = term && term._core && term._core._renderService && term._core._renderService.dimensions.css.cell;
   return cell && cell.width ? cell.width : 8.4;
+}
+
+function isCellVisible(cell) {
+  if (!cell || cell.getWidth() === 0) return false;
+  const ch = cell.getChars();
+  return (ch !== "" && ch !== " ")
+    || (typeof cell.isBgDefault === "function" && !cell.isBgDefault())
+    || (typeof cell.isInverse === "function" && cell.isInverse());
 }
 
 function syncStageWidth() {
@@ -315,15 +339,8 @@ function syncStageWidth() {
     let lineEnd = 0;
     for (let col = term.cols - 1; col >= maxCols; col -= 1) {
       const cell = reusableCell ? line.getCell(col, reusableCell) : line.getCell(col);
-      if (!cell) continue;
-      const width = cell.getWidth();
-      if (width === 0) continue;
-      const ch = cell.getChars();
-      const visible = (ch !== "" && ch !== " ")
-        || (typeof cell.isBgDefault === "function" && !cell.isBgDefault())
-        || (typeof cell.isInverse === "function" && cell.isInverse());
-      if (visible) {
-        lineEnd = col + width;
+      if (isCellVisible(cell)) {
+        lineEnd = col + cell.getWidth();
         break;
       }
     }
@@ -334,15 +351,98 @@ function syncStageWidth() {
   const contentWidth = Math.ceil(paddedCols * cw);
   const finalWidth = Math.max(minWidth, contentWidth);
   screenStage.style.width = `${finalWidth}px`;
-  const maxScrollLeft = Math.max(0, screen.scrollWidth - screen.clientWidth);
-  if (screen.scrollLeft > maxScrollLeft) {
-    screen.scrollLeft = maxScrollLeft;
+  if (!readerMode && screen.clientWidth > 0) {
+    const maxScrollLeft = Math.max(0, screen.scrollWidth - screen.clientWidth);
+    if (screen.scrollLeft > maxScrollLeft) {
+      screen.scrollLeft = maxScrollLeft;
+    }
   }
+}
+
+function isTerminalLineVisible(line, cols, reusableCell) {
+  if (!line) return false;
+  if (line.translateToString(true).length > 0) return true;
+  for (let col = cols - 1; col >= 0; col -= 1) {
+    const cell = reusableCell ? line.getCell(col, reusableCell) : line.getCell(col);
+    if (isCellVisible(cell)) return true;
+  }
+  return false;
+}
+
+function syncStageHeight() {
+  if (!term || !screenStage) return;
+  const buf = term.buffer && term.buffer.active;
+  const resetToFull = () => {
+    screenStage.style.height = "";
+    screenStage.style.removeProperty("--stage-height");
+  };
+  // 备选屏幕（vim/htop/tmux 等全屏 TUI）或用户上翻历史回滚区时，恢复完整高度避免裁切。
+  if (!buf || buf.type === "alternate" || buf.viewportY < buf.baseY) {
+    resetToFull();
+    if (screenStage.scrollTop) screenStage.scrollTop = 0;
+    return;
+  }
+  const totalRows = Math.max(1, term.rows || 1);
+  const reusableCell = buf.getNullCell ? buf.getNullCell() : null;
+  let lastVisibleRow = -1;
+  for (let row = totalRows - 1; row >= 0; row -= 1) {
+    const line = buf.getLine(buf.baseY + row);
+    if (isTerminalLineVisible(line, term.cols, reusableCell)) {
+      lastVisibleRow = row;
+      break;
+    }
+  }
+  const cursorRow = typeof buf.cursorY === "number" ? buf.cursorY : 0;
+  const contentRows = Math.max(lastVisibleRow + 1, cursorRow + 1);
+  const usedRows = Math.min(totalRows, Math.max(MIN_ADAPTIVE_ROWS, contentRows + 1));
+  if (usedRows >= totalRows) {
+    resetToFull();
+  } else {
+    const ch = cellHeightPx();
+    const xtermScreen = term.element && term.element.querySelector(".xterm-screen");
+    const fullHeight = xtermScreen && xtermScreen.offsetHeight
+      ? xtermScreen.offsetHeight
+      : Math.ceil(totalRows * ch);
+    const targetHeight = Math.ceil(usedRows * ch) + 4;
+    if (fullHeight > 0 && targetHeight >= fullHeight) {
+      resetToFull();
+    } else {
+      screenStage.style.height = `${targetHeight}px`;
+      screenStage.style.setProperty("--stage-height", `${targetHeight}px`);
+    }
+  }
+  if (screenStage.scrollTop) screenStage.scrollTop = 0;
+  if (!readerMode && screen.clientHeight > 0) {
+    const maxScrollTop = Math.max(0, screen.scrollHeight - screen.clientHeight);
+    if (screen.scrollTop > maxScrollTop) {
+      screen.scrollTop = maxScrollTop;
+    }
+  }
+}
+
+function scheduleStageHeightSync() {
+  if (stageHeightFrame) return;
+  stageHeightFrame = requestAnimationFrame(() => {
+    stageHeightFrame = 0;
+    syncStageHeight();
+    // 仅同步状态，不在此处调用 alignScreenToLivePosition，避免鼠标滚轮上翻回滚区时被抢先拉回底部。
+    syncStickToBottom();
+  });
 }
 
 function updateJumpBottomButton() {
   if (!jumpBottom) return;
   jumpBottom.hidden = stickToBottom;
+}
+
+function isCursorInScreenViewport(buf) {
+  const ch = cellHeightPx();
+  const cursorY = (buf && typeof buf.cursorY === "number") ? buf.cursorY : 0;
+  const cursorTop = 6 + cursorY * ch;
+  const cursorBottom = cursorTop + ch;
+  const viewTop = screen.scrollTop;
+  const viewBottom = viewTop + screen.clientHeight;
+  return cursorBottom >= viewTop - ch && cursorTop <= viewBottom + ch;
 }
 
 function syncStickToBottom() {
@@ -352,12 +452,26 @@ function syncStickToBottom() {
     updateJumpBottomButton();
     return;
   }
-  if (!term) return;
+  if (!term || screen.clientHeight <= 0) return;
   const buf = term.buffer && term.buffer.active;
+  if (buf && buf.type === "alternate") {
+    stickToBottom = isCursorInScreenViewport(buf);
+    updateJumpBottomButton();
+    return;
+  }
   const termAtBottom = !buf || buf.viewportY >= buf.baseY;
   const screenGap = screen.scrollHeight - screen.scrollTop - screen.clientHeight;
-  const screenAtBottom = screenGap <= 8;
-  stickToBottom = termAtBottom && screenAtBottom;
+  let screenAligned = screenGap <= 8;
+  if (!screenAligned && termAtBottom && buf) {
+    // 与 alignScreenToLivePosition 保持一致：普通缓冲区 TUI 光标位于末页之上时，光标可见即视为已跟随。
+    const ch = cellHeightPx();
+    const cursorY = typeof buf.cursorY === "number" ? buf.cursorY : 0;
+    const cursorBottom = 6 + (cursorY + 1) * ch;
+    if (cursorBottom < screen.scrollHeight - screen.clientHeight + ch) {
+      screenAligned = isCursorInScreenViewport(buf);
+    }
+  }
+  stickToBottom = termAtBottom && screenAligned;
   updateJumpBottomButton();
 }
 
@@ -368,8 +482,6 @@ function scrollTerminalByPixels(deltaY, state) {
 
   // deltaY < 0: 手指向下滑，想看更上面的旧输出（先滚 #screen 到顶，再滚 xterm scrollback 往上）
   // deltaY > 0: 手指向上滑，想看更下面的新输出（先滚 xterm scrollback 往下，再滚 #screen 到底）
-  const maxScreenTop = Math.max(0, screen.scrollHeight - screen.clientHeight);
-
   if (remaining < 0 && screen.scrollTop > 0) {
     const nextTop = Math.max(0, screen.scrollTop + remaining);
     const consumed = nextTop - screen.scrollTop;
@@ -394,6 +506,7 @@ function scrollTerminalByPixels(deltaY, state) {
         const actualLines = buf.viewportY - beforeY;
         state.carryPx -= actualLines * ch;
         if (actualLines !== 0) {
+          syncStageHeight();
           moved = true;
           remaining = 0;
         }
@@ -406,6 +519,7 @@ function scrollTerminalByPixels(deltaY, state) {
     }
   }
 
+  const maxScreenTop = Math.max(0, screen.scrollHeight - screen.clientHeight);
   if (remaining > 0 && screen.scrollTop < maxScreenTop) {
     const nextTop = Math.min(maxScreenTop, screen.scrollTop + remaining);
     if (nextTop !== screen.scrollTop) {
@@ -504,6 +618,49 @@ function installTouchScroll() {
   }, { passive: true });
 }
 
+function scrollScreenToCursor(buf) {
+  const ch = cellHeightPx();
+  const cursorY = (buf && typeof buf.cursorY === "number") ? buf.cursorY : 0;
+  const paddingTop = 6;
+  const cursorTop = paddingTop + cursorY * ch;
+  const cursorBottom = cursorTop + ch;
+  const viewTop = screen.scrollTop;
+  const viewBottom = viewTop + screen.clientHeight;
+  const maxTop = Math.max(0, screen.scrollHeight - screen.clientHeight);
+  let targetTop = viewTop;
+  if (cursorBottom > viewBottom - ch) {
+    targetTop = cursorBottom + ch - screen.clientHeight;
+  } else if (cursorTop < viewTop + ch) {
+    targetTop = cursorTop - ch;
+  }
+  screen.scrollTop = Math.max(0, Math.min(maxTop, Math.round(targetTop)));
+}
+
+function alignScreenToLivePosition() {
+  if (!term || typeof term.scrollToBottom !== "function") return;
+  const buf = term.buffer && term.buffer.active;
+  if (buf && buf.type === "alternate") {
+    syncStageHeight();
+    scrollScreenToCursor(buf);
+    return;
+  }
+  term.scrollToBottom();
+  syncStageHeight();
+  const maxTop = Math.max(0, screen.scrollHeight - screen.clientHeight);
+  if (maxTop <= 0) {
+    screen.scrollTop = 0;
+    return;
+  }
+  const ch = cellHeightPx();
+  const cursorY = (buf && typeof buf.cursorY === "number") ? buf.cursorY : 0;
+  const cursorBottom = 6 + (cursorY + 1) * ch;
+  if (cursorBottom < screen.scrollHeight - screen.clientHeight + ch) {
+    scrollScreenToCursor(buf);
+  } else {
+    screen.scrollTop = maxTop;
+  }
+}
+
 function revealCursor() {
   stickToBottom = true;
   updateJumpBottomButton();
@@ -518,12 +675,10 @@ function revealCursor() {
     return;
   }
   if (!term || typeof term.scrollToBottom !== "function") return;
-  term.scrollToBottom();
-  screen.scrollTop = screen.scrollHeight;
+  alignScreenToLivePosition();
   requestAnimationFrame(() => {
-    if (!term || !stickToBottom) return;
-    term.scrollToBottom();
-    screen.scrollTop = screen.scrollHeight;
+    if (!term || !stickToBottom || readerMode) return;
+    alignScreenToLivePosition();
     updateJumpBottomButton();
   });
 }
@@ -696,7 +851,9 @@ function pinVisibleArea() {
   if (term) {
     if (!remoteSizeSynced && !manualSizeOverride) fitRows();
     syncStageWidth();
+    syncStageHeight();
     if (stickToBottom) revealCursor();
+    else syncStickToBottom();
   }
 }
 
@@ -712,6 +869,7 @@ function applyRemoteSize(cols, rows) {
   document.querySelector("#cols").value = String(safeCols);
   document.querySelector("#rows").value = String(safeRows);
   syncStageWidth();
+  syncStageHeight();
 }
 
 function fitRows() {
@@ -721,6 +879,7 @@ function fitRows() {
   const rows = Math.max(10, Math.min(200, Math.floor(screen.clientHeight / cell.height)));
   if (rows !== term.rows) term.resize(term.cols, rows);
   document.querySelector("#rows").value = String(term.rows);
+  syncStageHeight();
 }
 
 function encodeKey(event) {
@@ -761,6 +920,8 @@ async function selectPane(tabId, paneId) {
   manualSizeOverride = false;
   remoteBracketedPaste = false;
   lastSnapshotText = null;
+  stickToBottom = true;
+  updateJumpBottomButton();
   ensureTerminal();
   highlight();
   if (drawerQuery.matches) setDrawer(false);
@@ -770,6 +931,9 @@ async function selectPane(tabId, paneId) {
     cursor = null;
     streamId = null;
     term.reset();
+    syncStageWidth();
+    syncStageHeight();
+    screen.scrollTop = 0;
   });
   if (gen !== generation) return;
   term.focus();
@@ -826,10 +990,12 @@ function connectWebSocket(gen, attempt) {
           await new Promise((resolve) => term.write(msg.ansi, resolve));
         }
         syncStageWidth();
+        syncStageHeight();
         streamId = msg.stream_id;
         cursor = msg.cursor;
         if (readerMode) renderReaderNow();
         else if (stickToBottom) revealCursor();
+        else syncStickToBottom();
         setStatus(`已连接 ${currentTab.slice(0, 8)} · ${term.cols}×${term.rows} · 实时推送`);
       });
       return;
@@ -840,8 +1006,10 @@ function connectWebSocket(gen, attempt) {
         if (msg.data) {
           await new Promise((resolve) => term.write(msg.data, resolve));
           syncStageWidth();
+          syncStageHeight();
           if (readerMode) scheduleReaderUpdate();
           else if (stickToBottom) revealCursor();
+          else syncStickToBottom();
         }
         streamId = msg.stream_id;
         cursor = msg.cursor;
@@ -852,6 +1020,8 @@ function connectWebSocket(gen, attempt) {
       afterTurn(async () => {
         if (gen !== generation) return;
         applyRemoteSize(msg.cols, msg.rows);
+        if (!readerMode && stickToBottom) revealCursor();
+        else syncStickToBottom();
         setStatus(`已连接 ${currentTab.slice(0, 8)} · ${term.cols}×${term.rows} · 实时推送`);
       });
       return;
@@ -999,7 +1169,11 @@ async function closeTab(tab) {
     closeActiveSocket();
     currentTab = null;
     currentPane = null;
-    if (term) term.reset();
+    if (term) {
+      term.reset();
+      syncStageWidth();
+      syncStageHeight();
+    }
   }
   await refreshTabs();
   setStatus(`已关闭 ${label}`);
@@ -1109,7 +1283,11 @@ async function refreshTabs() {
     closeActiveSocket();
     currentTab = null;
     currentPane = null;
-    if (term) term.reset();
+    if (term) {
+      term.reset();
+      syncStageWidth();
+      syncStageHeight();
+    }
   }
   if (!currentTab && tabs.length) {
     const first = tabs[0];
@@ -1143,8 +1321,10 @@ async function catchUp(gen) {
       if (body.data) {
         await new Promise((resolve) => term.write(body.data, resolve));
         syncStageWidth();
+        syncStageHeight();
         if (readerMode) scheduleReaderUpdate();
         else if (stickToBottom) revealCursor();
+        else syncStickToBottom();
       }
       if (gen !== generation) return;
       cursor = body.cursor;
@@ -1275,6 +1455,143 @@ for (const [label, data] of KEYS) {
   keys.appendChild(button);
 }
 
+function findEditableTarget() {
+  const active = document.activeElement;
+  if (!active || active === document.body) return null;
+  if (term && active === term.textarea) return null;
+  if (!appView || !appView.contains(active)) return null;
+  if (active.disabled || active.readOnly) return null;
+  // 排除已隐藏或位于收起抽屉中的输入框，避免符号误注入不可见控件。
+  if (active.offsetParent === null) return null;
+  if (drawerQuery.matches && !document.body.classList.contains("drawer-open") && active.closest("#drawer")) {
+    return null;
+  }
+  if (active.tagName === "TEXTAREA") return active;
+  if (active.tagName === "INPUT") {
+    const type = (active.type || "text").toLowerCase();
+    if (type === "text" || type === "search" || type === "url" || type === "password" || type === "tel") {
+      return active;
+    }
+  }
+  return null;
+}
+
+function injectSymbol(symbol) {
+  const target = findEditableTarget();
+  if (target) {
+    const start = typeof target.selectionStart === "number" ? target.selectionStart : target.value.length;
+    const end = typeof target.selectionEnd === "number" ? target.selectionEnd : start;
+    let inserted = false;
+    if (typeof target.setRangeText === "function") {
+      try {
+        target.setRangeText(symbol, start, end, "end");
+        inserted = true;
+      } catch (_error) {
+        inserted = false;
+      }
+    }
+    if (!inserted) {
+      target.value = `${target.value.slice(0, start)}${symbol}${target.value.slice(end)}`;
+      const caret = start + symbol.length;
+      if (typeof target.setSelectionRange === "function") {
+        try {
+          target.setSelectionRange(caret, caret);
+        } catch (_error) {}
+      }
+    }
+    target.dispatchEvent(new Event("input", { bubbles: true }));
+    return;
+  }
+  enqueue(symbol);
+  revealCursor();
+}
+
+if (symbolsBar) {
+  for (const symbol of SYMBOLS) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.tabIndex = -1;
+    button.textContent = symbol;
+    button.setAttribute("aria-label", `输入符号 ${symbol}`);
+    let touchStartX = 0;
+    let touchStartY = 0;
+    let touchActive = false;
+    let touchMoved = false;
+    let lastTouchAt = 0;
+
+    const clearPressed = () => {
+      button.classList.remove("pressed");
+    };
+
+    // touchstart 保持 passive，保证在符号栏按钮上直接左右滑动流畅；
+    // 仅在单指纯轻点（未滑动）的 touchend 阻止默认聚焦转移，确保手机软键盘不收起。
+    button.addEventListener("touchstart", (event) => {
+      lastTouchAt = performance.now();
+      if (event.touches.length !== 1) {
+        touchActive = false;
+        touchMoved = true;
+        clearPressed();
+        return;
+      }
+      const touch = event.touches[0];
+      touchStartX = touch.clientX;
+      touchStartY = touch.clientY;
+      touchActive = true;
+      touchMoved = false;
+      button.classList.add("pressed");
+    }, { passive: true });
+
+    button.addEventListener("touchmove", (event) => {
+      if (!touchActive || touchMoved) return;
+      if (event.touches.length !== 1) {
+        touchActive = false;
+        touchMoved = true;
+        clearPressed();
+        return;
+      }
+      const touch = event.touches[0];
+      if (Math.abs(touch.clientX - touchStartX) > 8 || Math.abs(touch.clientY - touchStartY) > 8) {
+        touchMoved = true;
+        clearPressed();
+      }
+    }, { passive: true });
+
+    button.addEventListener("touchend", (event) => {
+      const shouldInject = touchActive && !touchMoved && event.cancelable;
+      touchActive = false;
+      lastTouchAt = performance.now();
+      clearPressed();
+      if (!shouldInject) return;
+      event.preventDefault();
+      injectSymbol(symbol);
+    }, { passive: false });
+
+    button.addEventListener("touchcancel", () => {
+      touchActive = false;
+      touchMoved = true;
+      lastTouchAt = performance.now();
+      clearPressed();
+    }, { passive: true });
+
+    button.addEventListener("mousedown", (event) => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      if (performance.now() - lastTouchAt < 500) return;
+      button.classList.add("pressed");
+      injectSymbol(symbol);
+    });
+
+    button.addEventListener("mouseup", clearPressed);
+    button.addEventListener("mouseleave", clearPressed);
+    button.addEventListener("click", (event) => {
+      if (event.detail !== 0 || performance.now() - lastTouchAt < 500) return;
+      injectSymbol(symbol);
+    });
+
+    symbolsBar.appendChild(button);
+  }
+}
+
 document.querySelector("#open-local").addEventListener("click", () => {
   setStatus("正在打开本地终端…");
   api("/api/v1/tabs/local", {
@@ -1351,6 +1668,10 @@ document.querySelector("#resize").addEventListener("click", () => {
   const cols = Number(document.querySelector("#cols").value) || 200;
   const rows = Number(document.querySelector("#rows").value) || 50;
   term.resize(cols, rows);
+  syncStageWidth();
+  syncStageHeight();
+  if (!readerMode && stickToBottom) revealCursor();
+  else syncStickToBottom();
 });
 
 window.addEventListener("resize", pinVisibleArea);
@@ -1611,7 +1932,11 @@ async function switchInstance(pid) {
   wsSupported = true;
   remoteSizeSynced = false;
   manualSizeOverride = false;
-  if (term) term.reset();
+  if (term) {
+    term.reset();
+    syncStageWidth();
+    syncStageHeight();
+  }
   const info = await api("/select-instance", {
     method: "POST",
     headers: { "Content-Type": "application/json" },

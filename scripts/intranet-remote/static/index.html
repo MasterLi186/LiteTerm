@@ -213,6 +213,7 @@
     #screen-stage {
       min-width: 100%;
       overflow: hidden;
+      overflow: clip;
       position: relative;
     }
     #reader {
@@ -335,6 +336,37 @@
       border-color: var(--accent);
       background: #3a3124;
     }
+    #symbols {
+      display: flex;
+      flex-wrap: nowrap;
+      gap: 5px;
+      align-items: center;
+      overflow-x: auto;
+      overflow-y: hidden;
+      scrollbar-width: none;
+      touch-action: pan-x;
+      -webkit-overflow-scrolling: touch;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+    }
+    #symbols::-webkit-scrollbar { display: none; }
+    #symbols button {
+      flex: 0 0 auto;
+      min-width: 34px;
+      min-height: 30px;
+      padding: 3px 8px;
+      background: #1f242d;
+      font: 600 15px/1.1 "DejaVu Sans Mono", "Noto Sans Mono", monospace;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+      touch-action: pan-x;
+    }
+    #symbols button.pressed {
+      border-color: var(--accent);
+      background: #3a3124;
+    }
     label { color: var(--muted); display: inline-flex; gap: 6px; align-items: center; }
     #status { color: var(--muted); }
     input[type="number"] {
@@ -374,6 +406,11 @@
         min-height: 36px;
         padding: 5px 10px;
       }
+      #symbols button {
+        min-width: 34px;
+        min-height: 32px;
+        padding: 4px 8px;
+      }
       #prompt-input { font-size: 16px; }
       #workspace { display: block; height: 100%; width: 100%; max-width: 100%; overflow: hidden; }
       #drawer-backdrop {
@@ -409,8 +446,8 @@
     @media (max-width: 820px), (pointer: coarse) {
       html, body { position: fixed; inset: 0; width: 100%; height: 100%; overflow: hidden; overscroll-behavior: none; }
       #screen { overflow: auto; touch-action: pan-x; -webkit-overflow-scrolling: touch; }
-      /* 安卓输入法不会把文字提交到屏幕外或 0 尺寸的输入框。输入框放在底部，避免浏览器把画面卷到旧输出。 */
-      .xterm .xterm-helpers { top: 0; right: 0; bottom: 0; height: auto; width: 100%; }
+      /* 安卓输入法不会把文字提交到屏幕外或 0 尺寸的输入框。输入框贴在可见内容底部，避免浏览器把画面卷到旧输出。 */
+      .xterm .xterm-helpers { top: 0; right: 0; bottom: auto; height: var(--stage-height, 100%); width: 100%; }
       .xterm .xterm-helper-textarea {
         left: 0 !important;
         top: auto !important;
@@ -507,6 +544,7 @@
     </div>
     <footer>
       <div id="keys"></div>
+      <div id="symbols" aria-label="常用符号快捷栏"></div>
       <div id="composer">
         <textarea id="prompt-input" rows="1" placeholder="输入指令或中文 Prompt…" enterkeyhint="send"></textarea>
         <button id="prompt-paste" type="button" title="仅填入终端，不按回车">填入</button>
@@ -521,6 +559,6 @@
     </footer>
   </section>
   <script src="./xterm.js"></script>
-  <script src="./app.js?v=23"></script>
+  <script src="./app.js?v=26"></script>
 </body>
 </html>
