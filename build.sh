@@ -209,7 +209,9 @@ build_desktop() {
 build_relay() {
     command -v tar >/dev/null 2>&1 || die "未找到 tar"
     [[ -f "$RELAY_TEMPLATES_DIR/Dockerfile" ]] || die "缺少模板：$RELAY_TEMPLATES_DIR/Dockerfile"
+    [[ -f "$RELAY_TEMPLATES_DIR/deploy.sh" ]] || die "缺少脚本：$RELAY_TEMPLATES_DIR/deploy.sh"
     [[ -f "$RELAY_TEMPLATES_DIR/liteterm-relay.service" ]] || die "缺少模板：$RELAY_TEMPLATES_DIR/liteterm-relay.service"
+    [[ -f "$RELAY_TEMPLATES_DIR/nginx-relay.conf.example" ]] || die "缺少模板：$RELAY_TEMPLATES_DIR/nginx-relay.conf.example"
     [[ -f "$RELAY_TEMPLATES_DIR/Caddyfile.example" ]] || die "缺少模板：$RELAY_TEMPLATES_DIR/Caddyfile.example"
     [[ -f "$RELAY_TEMPLATES_DIR/README.md" ]] || die "缺少模板：$RELAY_TEMPLATES_DIR/README.md"
 
@@ -258,8 +260,10 @@ build_relay() {
     stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/liteterm-relay-pkg.XXXXXX")"
     mkdir -p -- "$stage_dir/$bundle_name"
     install -m 0755 "$binary" "$stage_dir/$bundle_name/liteterm-relay"
+    install -m 0755 "$RELAY_TEMPLATES_DIR/deploy.sh" "$stage_dir/$bundle_name/deploy.sh"
     install -m 0644 "$RELAY_TEMPLATES_DIR/Dockerfile" "$stage_dir/$bundle_name/Dockerfile"
     install -m 0644 "$RELAY_TEMPLATES_DIR/liteterm-relay.service" "$stage_dir/$bundle_name/liteterm-relay.service"
+    install -m 0644 "$RELAY_TEMPLATES_DIR/nginx-relay.conf.example" "$stage_dir/$bundle_name/nginx-relay.conf.example"
     install -m 0644 "$RELAY_TEMPLATES_DIR/Caddyfile.example" "$stage_dir/$bundle_name/Caddyfile.example"
     install -m 0644 "$RELAY_TEMPLATES_DIR/README.md" "$stage_dir/$bundle_name/README.md"
 
@@ -269,7 +273,7 @@ build_relay() {
     [[ -s "$package" ]] || die "生成的 Relay 压缩包为空：$package"
     local tar_listing entry
     tar_listing="$(tar -tzf "$package")"
-    for entry in liteterm-relay Dockerfile liteterm-relay.service Caddyfile.example README.md; do
+    for entry in liteterm-relay deploy.sh Dockerfile liteterm-relay.service nginx-relay.conf.example Caddyfile.example README.md; do
         grep -Fxq "${bundle_name}/${entry}" <<< "$tar_listing" || \
             die "Relay 压缩包缺少文件：${bundle_name}/${entry}"
     done
@@ -344,5 +348,6 @@ if [[ -n "$RELAY_PACKAGE" ]]; then
     ABS_RELAY="$(realpath -- "$RELAY_PACKAGE")"
     REL_RELAY="${RELAY_PACKAGE#"$SCRIPT_DIR/"}"
     printf '公网中转服务端包：%s\n' "$ABS_RELAY"
-    printf '云服务器解压命令：tar -xzf %s\n' "$(basename -- "$REL_RELAY")"
+    RELAY_BASE="$(basename -- "$REL_RELAY")"
+    printf '云服务器一键部署：tar -xzf %s && cd %s && sudo ./deploy.sh\n' "$RELAY_BASE" "${RELAY_BASE%.tar.gz}"
 fi

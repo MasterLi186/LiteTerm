@@ -1,0 +1,41 @@
+# LiteTerm Relay 专用 Nginx 反向代理片段
+#
+# 使用方法：
+# 1. 将下方 3 个 location 复制到你已有的 HTTPS (listen 443 ssl) server { ... } 块中；
+# 2. 若 liteterm-relay 修改了监听端口，将 19530 替换为实际端口；
+# 3. 执行 nginx -t && nginx -s reload（或 docker exec <nginx容器> nginx -s reload）；
+# 4. 验证：curl -s https://relay.your-domain.com/relay/healthz
+
+location = /relay/connect {
+    proxy_pass http://127.0.0.1:19530/relay/connect;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    proxy_buffering off;
+}
+
+location = /relay/healthz {
+    proxy_pass http://127.0.0.1:19530/healthz;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+}
+
+location /d/ {
+    proxy_pass http://127.0.0.1:19530/d/;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    proxy_buffering off;
+}
