@@ -323,6 +323,21 @@ pub(super) fn left_mouse_gesture(
     }
 }
 
+/// Shift+左键是否应从已有选区扩展：
+/// - 终端处于鼠标模式（如 tmux `mouse on`）时，Shift 专用于绕过鼠标上报并还原普通左键行为
+///   （单击/双击选词/三击选行/拖拽，与 Terminator/VTE 一致），不触发扩选；
+/// - 命中双击/三击连击时优先选词/选行，不被扩选劫持；
+/// - 非鼠标模式下仅在已有可见非空选区且未按 Alt 块选时从原锚点扩展。
+pub(super) fn should_extend_selection_on_shift_press(
+    mouse_mode: bool,
+    shift: bool,
+    block: bool,
+    has_nonempty_selection: bool,
+    is_multi_click: bool,
+) -> bool {
+    !mouse_mode && shift && !block && has_nonempty_selection && !is_multi_click
+}
+
 pub(super) fn terminal_report_release_cell(
     gesture: Option<LeftMouseGesture>,
     current_cell: Option<(usize, usize)>,

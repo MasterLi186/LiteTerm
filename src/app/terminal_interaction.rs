@@ -12,15 +12,17 @@ impl App {
         self.pane_id_at(x, y).is_some()
     }
 
-    /// 该 pane 当前是否已有选区锚点（用于 Shift+左键扩展选区）。
+    /// 该 pane 当前是否已有可见非空选区（用于非鼠标模式下 Shift+左键扩展选区）。
     ///
-    /// 选区在鼠标释放后仍保留，因此 Shift+点击会从“上一次选择”的锚点继续扩展。
+    /// 普通单击未拖动只留下不可见空锚点，`selection_range()` 返回 `None`，
+    /// 避免“点选 A 再点选 B”误把两处点选拉成区间（对齐 Terminator/VTE）。
     pub(super) fn pane_has_selection(&self, pane_id: &str) -> bool {
         self.terminal_for_pane(pane_id).is_some_and(|terminal| {
             terminal
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .has_selection_anchor()
+                .selection_range()
+                .is_some()
         })
     }
 

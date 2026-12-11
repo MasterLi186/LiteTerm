@@ -752,21 +752,29 @@ impl App {
                             self.send_mouse_event_to_pane(&pane_id, 0, cell.0, cell.1, true);
                             return;
                         }
-                        // Shift+左键：已有选区时从原锚点扩展，而不是重新开始
-                        // 一个单格选区（终端通用交互）。Alt 表示要新建块选择，
-                        // 因此 Shift+Alt 不在此扩展。
-                        if shift && !block && self.pane_has_selection(&pane_id) {
+                        let now = Instant::now();
+                        let elapsed = now.duration_since(self.last_click_time).as_millis();
+                        let same_pos = cell == self.last_click_pos;
+                        let next_click_state =
+                            click_state_after_press(self.click_state, elapsed, same_pos);
+                        let is_multi_click =
+                            matches!(next_click_state, ClickState::Double | ClickState::Triple);
+                        // 非鼠标模式下已有可见选区时，Shift+左键从原锚点扩展；
+                        // 鼠标模式（tmux 等）下 Shift 仅绕过终端鼠标捕获，保持普通单击/双击/三击行为。
+                        if should_extend_selection_on_shift_press(
+                            mouse_mode,
+                            shift,
+                            block,
+                            self.pane_has_selection(&pane_id),
+                            is_multi_click,
+                        ) {
                             self.reset_click_sequence();
                             self.update_selection_for_pane(&pane_id, cell);
                             self.do_render();
                             return;
                         }
 
-                        let now = Instant::now();
-                        let elapsed = now.duration_since(self.last_click_time).as_millis();
-                        let same_pos = cell == self.last_click_pos;
-                        self.click_state =
-                            click_state_after_press(self.click_state, elapsed, same_pos);
+                        self.click_state = next_click_state;
                         let kind = selection_kind_for_press(self.click_state, block);
                         self.begin_selection_for_pane(&pane_id, cell, kind);
                         self.last_click_time = now;
