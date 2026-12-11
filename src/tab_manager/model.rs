@@ -117,6 +117,9 @@ pub struct TerminalPane {
     pub status: PaneStatus,
     pub serial_generation: u64,
     pub search: crate::terminal_search::TerminalSearchState,
+    /// 该子屏最新上报的动态标题或工作目录（OSC 0/2 与 bash 集成 cwd 按到达顺序互相覆盖）。
+    /// 后台子屏也会持续更新，切回焦点时立即同步到标签栏。
+    pub dynamic_label: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,6 +144,7 @@ impl TerminalPane {
             status: PaneStatus::Idle,
             serial_generation: 0,
             search: crate::terminal_search::TerminalSearchState::default(),
+            dynamic_label: None,
         }
     }
 
@@ -359,7 +363,9 @@ impl TerminalLayout {
 pub struct Tab {
     pub id: String,
     pub label: String,
-    /// SSH 标签名后的动态部分（远端当前目录或终端标题，取最新上报的一个），
+    /// 标签基础名（本地终端默认名或用户手动重命名后的名称），在焦点子屏尚无动态标题时回退显示。
+    pub base_label: String,
+    /// SSH 标签名后的动态部分（当前焦点子屏的远端目录或终端标题，取最新上报的一个），
     /// 标签栏显示为「标签名 · 后缀」，连接名因此始终可见。
     pub label_detail: Option<String>,
     pub tab_type: TabType,
@@ -408,7 +414,52 @@ impl Tab {
     }
 
     pub fn set_active_pane(&mut self, pane_id: &str) -> bool {
-        self.layout.set_active(pane_id)
+        let changed = self.layout.set_active(pane_id);
+        if changed {
+            self.sync_label_from_active_pane();
+        }
+        changed
+    }
+
+    /// 用当前活动子屏缓存的标题/工作目录同步标签栏显示；返回显示文本是否发生变化。
+    pub fn sync_label_from_active_pane(&mut self) -> bool {
+        match &self.tab_type {
+            TabType::Ssh { .. } => {
+                let dynamic = self.layout.active().dynamic_label.as_deref();
+                if self.label_detail.as_deref() == dynamic {
+                    return false;
+                }
+                self.label_detail = dynamic.map(str::to_owned);
+                true
+            }
+            TabType::Local { .. } => {
+                let next = self
+                    .layout
+                    .active()
+                    .dynamic_label
+                    .as_deref()
+                    .unwrap_or(self.base_label.as_str());
+                if self.label == next {
+                    return false;
+                }
+                self.label = next.to_owned();
+                true
+            }
+            TabType::Serial { .. }
+            | TabType::Recording { .. }
+            | TabType::Process { .. }
+            | TabType::Network { .. }
+            | TabType::Settings => {
+                let Some(next) = self.layout.active().dynamic_label.as_deref() else {
+                    return false;
+                };
+                if self.label == next {
+                    return false;
+                }
+                self.label = next.to_owned();
+                true
+            }
+        }
     }
 
     pub fn active_pane_id(&self) -> &str {

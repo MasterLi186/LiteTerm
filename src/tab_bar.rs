@@ -218,6 +218,7 @@ pub struct TabRenameDialog {
     target_id: Option<String>,
     value: String,
     request_focus: bool,
+    ime_composing: bool,
 }
 
 impl TabRenameDialog {
@@ -225,6 +226,7 @@ impl TabRenameDialog {
         self.target_id = Some(tab_id);
         self.value = label;
         self.request_focus = true;
+        self.ime_composing = false;
     }
 
     pub fn is_open(&self) -> bool {
@@ -235,11 +237,34 @@ impl TabRenameDialog {
         self.target_id = None;
         self.value.clear();
         self.request_focus = false;
+        self.ime_composing = false;
     }
 
     pub fn render(&mut self, ctx: &egui::Context) -> Option<TabRenameRequest> {
         let target_id = self.target_id.as_ref()?.clone();
         let (escape_pressed, enter_pressed) = ctx.input_mut(|input| {
+            let mut ime_active_this_frame = self.ime_composing;
+            for event in &input.events {
+                if let egui::Event::Ime(ime_event) = event {
+                    match ime_event {
+                        egui::ImeEvent::Preedit(text) => {
+                            self.ime_composing = !text.is_empty();
+                            ime_active_this_frame = true;
+                        }
+                        egui::ImeEvent::Commit(_) => {
+                            self.ime_composing = false;
+                            ime_active_this_frame = true;
+                        }
+                        egui::ImeEvent::Disabled => {
+                            self.ime_composing = false;
+                        }
+                        egui::ImeEvent::Enabled => {}
+                    }
+                }
+            }
+            if ime_active_this_frame {
+                return (false, false);
+            }
             let escape = input.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
             let enter = input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
             (escape, enter)

@@ -129,9 +129,11 @@ impl TabManager {
             status: PaneStatus::Connected,
             serial_generation: 0,
             search: crate::terminal_search::TerminalSearchState::default(),
+            dynamic_label: None,
         };
         let tab = Tab {
             id: id.clone(),
+            base_label: label.clone(),
             label,
             tab_type: TabType::Local {
                 shell_path: shell.to_string(),
@@ -183,9 +185,11 @@ impl TabManager {
             status: PaneStatus::Connected,
             serial_generation: 0,
             search: crate::terminal_search::TerminalSearchState::default(),
+            dynamic_label: None,
         };
         let tab = Tab {
             id: id.clone(),
+            base_label: label.clone(),
             label,
             tab_type: TabType::Local {
                 shell_path: shell.to_string(),
@@ -208,6 +212,7 @@ impl TabManager {
         let tab = Tab {
             id: id.clone(),
             label: format!("{} (连接中...)", conn.label),
+            base_label: conn.label.clone(),
             tab_type: TabType::Ssh {
                 label: conn.label.clone(),
                 params: crate::ssh::ConnectionParams::from(conn),
@@ -250,6 +255,7 @@ impl TabManager {
         let tab = Tab {
             id: id.clone(),
             label: label.clone(),
+            base_label: label.clone(),
             tab_type: TabType::Process { label, key, params },
             layout: TerminalLayout::new(TerminalPane::empty(id.clone())),
             label_detail: None,
@@ -278,6 +284,7 @@ impl TabManager {
         self.tabs.push(Tab {
             id: id.clone(),
             label: label.clone(),
+            base_label: label.clone(),
             tab_type: TabType::Network {
                 label,
                 key,
@@ -308,6 +315,7 @@ impl TabManager {
         self.tabs.push(Tab {
             id: id.clone(),
             label: "设置".into(),
+            base_label: "设置".into(),
             tab_type: TabType::Settings,
             layout: TerminalLayout::new(TerminalPane::empty(id.clone())),
             label_detail: None,
@@ -326,6 +334,7 @@ impl TabManager {
         self.tabs.push(Tab {
             id: id.clone(),
             label: format!("{tab_label} (打开中...)"),
+            base_label: tab_label,
             tab_type: TabType::Serial { spec: spec.clone() },
             layout: TerminalLayout::new(pane),
             label_detail: None,
@@ -358,6 +367,7 @@ impl TabManager {
         pane.status = PaneStatus::Connected;
         self.tabs.push(Tab {
             id: id.clone(),
+            base_label: label.clone(),
             label,
             tab_type: TabType::Recording { path },
             layout: TerminalLayout::new(pane),
@@ -560,6 +570,7 @@ impl TabManager {
                 .shutdown();
             return Err("活动面板已失效".into());
         }
+        tab.sync_label_from_active_pane();
         Ok(plan)
     }
 
@@ -580,6 +591,7 @@ impl TabManager {
             } => {
                 removed.completion.cancel_pending_fill();
                 shutdown_terminal(&removed.terminal);
+                tab.sync_label_from_active_pane();
                 CloseActivePaneResult::Closed {
                     tab_id: tab.id.clone(),
                     pane_id,
@@ -613,6 +625,7 @@ impl TabManager {
                 removed.completion.cancel_pending_fill();
                 shutdown_terminal(&removed.terminal);
                 let active_pane_id = if was_active {
+                    tab.sync_label_from_active_pane();
                     suggested_active
                 } else {
                     tab.layout.set_active(&previous_active);
@@ -731,7 +744,8 @@ impl TabManager {
             Arc::new(Mutex::new(TerminalState::new())),
         );
         tab.read_thread_started = false;
-        // 旧会话的目录/标题已失效，重连后由新提示符重新上报。
+        // 旧会话的目录/标题已失效，重连后由新提示符重新上报；仅清空当前活动子屏。
+        tab.active_pane_mut().dynamic_label = None;
         tab.label_detail = None;
         tab.label = format!("{} (连接中...)", tab.label.trim_end_matches(" (连接中...)"));
         Some(SshReconnectPlan {
@@ -921,6 +935,7 @@ impl TabManager {
         };
 
         tab.label.clone_from(&label);
+        tab.base_label.clone_from(&label);
         match &mut tab.tab_type {
             TabType::Ssh {
                 label: type_label, ..
@@ -931,10 +946,11 @@ impl TabManager {
             | TabType::Network {
                 label: type_label, ..
             } => type_label.clone_from(&label),
-            TabType::Local { .. }
-            | TabType::Serial { .. }
-            | TabType::Recording { .. }
-            | TabType::Settings => {}
+            TabType::Local { .. } | TabType::Serial { .. } => {
+                // 非 SSH 终端标签手动重命名后清除当前子屏缓存的旧 OSC 标题，避免切屏或重复上报失同步。
+                tab.active_pane_mut().dynamic_label = None;
+            }
+            TabType::Recording { .. } | TabType::Settings => {}
         }
         true
     }

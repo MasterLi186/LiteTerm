@@ -810,6 +810,38 @@ pub(super) fn normalize_ui_wheel_events(events: &mut Vec<egui::Event>) {
     *events = normalized;
 }
 
+/// 修复 egui 0.31 在 Linux XIM（fcitx/搜狗等）下无法中英文混合输入的问题：
+/// winit X11 上屏时先发 `Preedit("", None)`（被 egui-winit 转成 `Disabled`），
+/// 再直接发 `Commit(text)`，整个过程没有发出 `ImeEvent::Enabled` 或非空 `Preedit`。
+/// egui `TextEdit` 处理 `ImeEvent::Commit` 时要求
+/// `cursor_range.secondary == state.ime_cursor_range.secondary`；由于从未同步过
+/// `ime_cursor_range`（始终为初始 `0..0`），只要光标不在 0（例如先输英文或已上屏过
+/// 一段中文），后续所有中文 `Commit` 都会被静默丢弃。
+///
+/// 在每个非空 `ImeEvent::Commit` 前补一条 `ImeEvent::Enabled`，让 `TextEdit`
+/// 先把 `ime_cursor_range` 同步到当前 `cursor_range` 再执行上屏替换。
+fn is_insertable_egui_ime_commit(event: &egui::Event) -> bool {
+    matches!(
+        event,
+        egui::Event::Ime(egui::ImeEvent::Commit(text))
+            if !text.is_empty() && text != "\n" && text != "\r"
+    )
+}
+
+pub(super) fn normalize_egui_ime_events(events: &mut Vec<egui::Event>) {
+    if !events.iter().any(is_insertable_egui_ime_commit) {
+        return;
+    }
+    let mut normalized = Vec::with_capacity(events.len() + 2);
+    for event in events.drain(..) {
+        if is_insertable_egui_ime_commit(&event) {
+            normalized.push(egui::Event::Ime(egui::ImeEvent::Enabled));
+        }
+        normalized.push(event);
+    }
+    *events = normalized;
+}
+
 pub(super) fn sanitize_pixels_per_point(pixels_per_point: f32) -> f32 {
     if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
         pixels_per_point

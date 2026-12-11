@@ -98,6 +98,7 @@ impl App {
         // 1. Run egui (tab bar + sidebar + dialogs)
         let mut egui_input = self.egui_state.as_mut().unwrap().take_egui_input(&window);
         normalize_ui_wheel_events(&mut egui_input.events);
+        normalize_egui_ime_events(&mut egui_input.events);
         let mut tab_action = tab_bar::TabBarAction::None;
         let mut tab_rename_request = None;
         let mut term_menu_action: Option<&str> = None;
@@ -864,6 +865,11 @@ impl App {
             rendered_completion_popup_snapshot = None;
         }
 
+        let egui_wants_immediate_repaint = egui_output
+            .viewport_output
+            .values()
+            .any(|output| output.repaint_delay.is_zero());
+
         self.egui_state
             .as_mut()
             .unwrap()
@@ -1124,7 +1130,7 @@ impl App {
         if self.handle_new_tab_selector_action(new_tab_action, &selector_connections) {
             window.request_redraw();
         }
-        if tab_renamed {
+        if tab_renamed || egui_wants_immediate_repaint {
             window.request_redraw();
         }
         if matches!(

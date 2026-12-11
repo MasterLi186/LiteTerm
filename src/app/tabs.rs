@@ -913,6 +913,7 @@ impl App {
                     }
                     pane.status = PaneStatus::Connected;
                     pane.ssh_connected = false;
+                    pane.dynamic_label = None;
                     true
                 }
                 Err(error) => {
@@ -926,6 +927,7 @@ impl App {
         };
         self.invalidate_completion_popup_snapshot();
         if started {
+            self.tab_manager.tabs[index].sync_label_from_active_pane();
             self.start_read_loop(tab_id, pane_id, session, terminal);
         }
     }
@@ -939,10 +941,8 @@ impl App {
     }
 
     /// 终端通过 OSC 0/2 设置了标题（Claude 等 agent 用它标注当前任务）：
-    /// 同步成标签名，和常见终端“标题跟随 shell”的行为一致。
-    ///
-    /// 只有发出事件的面板仍是该标签的活动面板时才更新，避免分屏里后台终端
-    /// 抢走标签名；标题过滤控制字符并限制长度，重复标题不触发重绘。
+    /// 按子屏缓存最新标题；只有当该子屏仍是活动子屏时才立刻同步到标签栏并触发重绘，
+    /// 后台子屏切回焦点时再同步，既避免后台抢标题又能随时反映焦点子屏状态。
     pub(super) fn apply_terminal_title(
         &mut self,
         tab_id: &str,
@@ -955,13 +955,6 @@ impl App {
         let Some(index) = self.tab_manager.find_by_id(tab_id) else {
             return false;
         };
-        let tab = &self.tab_manager.tabs[index];
-        let current = tab
-            .pane(pane_id)
-            .is_some_and(|pane| pane.completion.session() == session);
-        if !current || tab.active_pane_id() != pane_id {
-            return false;
-        }
         let cleaned: String = title
             .chars()
             .filter(|ch| !ch.is_control())
@@ -971,25 +964,30 @@ impl App {
         if cleaned.is_empty() {
             return false;
         }
+        let tab = &mut self.tab_manager.tabs[index];
+        let Some(pane) = tab.pane_mut(pane_id) else {
+            return false;
+        };
+        if pane.completion.session() != session {
+            return false;
+        }
+        if pane.dynamic_label.as_deref() != Some(cleaned) {
+            pane.dynamic_label = Some(cleaned.to_string());
+        }
+        if tab.active_pane_id() != pane_id {
+            return false;
+        }
         // SSH 标签保留连接名，标题只替换名称后面的动态部分（与 cwd 按到达顺序互相覆盖）。
-        if matches!(tab.tab_type, TabType::Ssh { .. }) {
-            if tab.label_detail.as_deref() == Some(cleaned) {
-                return false;
-            }
-            self.tab_manager.tabs[index].label_detail = Some(cleaned.to_string());
-        } else {
-            if cleaned == tab.label.as_str() {
-                return false;
-            }
-            self.tab_manager.tabs[index].label = cleaned.to_string();
+        if !tab.sync_label_from_active_pane() {
+            return false;
         }
         self.invalidate_completion_popup_snapshot();
         true
     }
 
-    /// Bash 集成在每次提示符前上报工作目录：SSH 标签在连接名后跟随远端当前目录，
-    /// 例如 `生产机 · ~/16t`。只有该面板仍是活动面板时才更新，避免分屏里后台
-    /// 终端抢走标签名；非 SSH 标签（本地、串口等）保持原有命名。
+    /// Bash 集成在每次提示符前上报工作目录：SSH 标签在连接名后跟随焦点子屏的远端当前目录，
+    /// 例如 `生产机 · ~/16t`。后台子屏同样缓存最新目录，切回焦点时立即同步到标签栏；
+    /// 非 SSH 标签（本地、串口等）保持原有命名。
     pub(super) fn apply_terminal_cwd(
         &mut self,
         tab_id: &str,
@@ -1002,14 +1000,7 @@ impl App {
         let Some(index) = self.tab_manager.find_by_id(tab_id) else {
             return false;
         };
-        let tab = &self.tab_manager.tabs[index];
-        if !matches!(tab.tab_type, TabType::Ssh { .. }) {
-            return false;
-        }
-        let current = tab
-            .pane(pane_id)
-            .is_some_and(|pane| pane.completion.session() == session);
-        if !current || tab.active_pane_id() != pane_id {
+        if !matches!(self.tab_manager.tabs[index].tab_type, TabType::Ssh { .. }) {
             return false;
         }
         let cleaned: String = cwd.chars().filter(|ch| !ch.is_control()).collect();
@@ -1018,10 +1009,22 @@ impl App {
             return false;
         }
         let detail = fit_cwd_label(cleaned, MAX_CWD_CHARS);
-        if tab.label_detail.as_deref() == Some(detail.as_str()) {
+        let tab = &mut self.tab_manager.tabs[index];
+        let Some(pane) = tab.pane_mut(pane_id) else {
+            return false;
+        };
+        if pane.completion.session() != session {
             return false;
         }
-        self.tab_manager.tabs[index].label_detail = Some(detail);
+        if pane.dynamic_label.as_deref() != Some(detail.as_str()) {
+            pane.dynamic_label = Some(detail);
+        }
+        if tab.active_pane_id() != pane_id {
+            return false;
+        }
+        if !tab.sync_label_from_active_pane() {
+            return false;
+        }
         self.invalidate_completion_popup_snapshot();
         true
     }

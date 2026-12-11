@@ -208,6 +208,11 @@ impl App {
         if cleared_maximize {
             self.refresh_pane_layout();
         }
+        if focused {
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
         focused
     }
 }
