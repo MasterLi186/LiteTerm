@@ -275,6 +275,21 @@ function ensureTerminal() {
     if (event.isComposing || event.key === "Process" || event.keyCode === 229 || event.key === "Unidentified") {
       return false;
     }
+    if (event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey) {
+      const lower = (event.key || "").toLowerCase();
+      if (lower === "c" && term.hasSelection()) {
+        const selected = term.getSelection();
+        if (selected) {
+          event.preventDefault();
+          copyTextToClipboard(selected);
+        }
+        return false;
+      }
+      if (lower === "v") {
+        // 放行浏览器原生 Ctrl+Shift+V，触发 screen 的 paste 事件。
+        return false;
+      }
+    }
     const data = encodeKey(event);
     if (data !== null && data !== undefined) {
       if (data === "\r" && performance.now() - lastComposition < 80) {
@@ -506,6 +521,8 @@ function ensureTerminal() {
 }
 
 let stickToBottom = true;
+let remoteCursorVisible = true;
+let remoteAppCursor = false;
 let touchMomentumFrame = 0;
 let stageHeightFrame = 0;
 let termComposing = false;
@@ -656,6 +673,22 @@ function isCursorInScreenViewport(buf) {
   return cursorBottom >= viewTop - ch && cursorTop <= viewBottom + ch;
 }
 
+function updateTerminalModesFromAnsi(chunk) {
+  if (!chunk) return;
+  if (chunk.includes("\u001b[?25")) {
+    const lastShow = chunk.lastIndexOf("\u001b[?25h");
+    const lastHide = chunk.lastIndexOf("\u001b[?25l");
+    if (lastShow > lastHide) remoteCursorVisible = true;
+    else if (lastHide > lastShow) remoteCursorVisible = false;
+  }
+  if (chunk.includes("\u001b[?1")) {
+    const lastOn = chunk.lastIndexOf("\u001b[?1h");
+    const lastOff = chunk.lastIndexOf("\u001b[?1l");
+    if (lastOn > lastOff) remoteAppCursor = true;
+    else if (lastOff > lastOn) remoteAppCursor = false;
+  }
+}
+
 function syncStickToBottom() {
   if (readerMode && readerText) {
     const gap = readerText.scrollHeight - readerText.scrollTop - readerText.clientHeight;
@@ -666,15 +699,18 @@ function syncStickToBottom() {
   if (!term || screen.clientHeight <= 0) return;
   const buf = term.buffer && term.buffer.active;
   if (buf && buf.type === "alternate") {
-    stickToBottom = isCursorInScreenViewport(buf);
+    stickToBottom = remoteCursorVisible
+      ? isCursorInScreenViewport(buf)
+      : (screen.scrollHeight - screen.scrollTop - screen.clientHeight) <= 8;
     updateJumpBottomButton();
     return;
   }
   const termAtBottom = !buf || buf.viewportY >= buf.baseY;
   const screenGap = screen.scrollHeight - screen.scrollTop - screen.clientHeight;
   let screenAligned = screenGap <= 8;
-  if (!screenAligned && termAtBottom && buf) {
-    // 与 alignScreenToLivePosition 保持一致：普通缓冲区 TUI 光标位于末页之上时，光标可见即视为已跟随。
+  if (!screenAligned && termAtBottom && buf && remoteCursorVisible) {
+    // 仅当真实光标可见时，普通缓冲区 TUI 光标位于末页之上才按光标视口判定跟随；
+    // agy 等隐藏硬件光标并在底部自绘输入框的 TUI 必须以画面底部为准。
     const ch = cellHeightPx();
     const cursorY = typeof buf.cursorY === "number" ? buf.cursorY : 0;
     const cursorBottom = 6 + (cursorY + 1) * ch;
@@ -852,7 +888,11 @@ function alignScreenToLivePosition() {
   const buf = term.buffer && term.buffer.active;
   if (buf && buf.type === "alternate") {
     syncStageHeight();
-    scrollScreenToCursor(buf);
+    if (remoteCursorVisible) {
+      scrollScreenToCursor(buf);
+    } else {
+      screen.scrollTop = Math.max(0, screen.scrollHeight - screen.clientHeight);
+    }
     return;
   }
   term.scrollToBottom();
@@ -860,6 +900,11 @@ function alignScreenToLivePosition() {
   const maxTop = Math.max(0, screen.scrollHeight - screen.clientHeight);
   if (maxTop <= 0) {
     screen.scrollTop = 0;
+    return;
+  }
+  // 隐藏硬件光标的 TUI（如 agy/Ink）常把真实光标停在顶部、底部自绘输入框，此时必须滚到底部。
+  if (!remoteCursorVisible) {
+    screen.scrollTop = maxTop;
     return;
   }
   const ch = cellHeightPx();
@@ -1096,27 +1141,84 @@ function fitRows() {
 function encodeKey(event) {
   if (event.metaKey || event.isComposing || event.key === "Process") return null;
   const key = event.key;
-  if (event.ctrlKey && !event.altKey && key.length === 1) {
-    const letter = key.toLowerCase();
-    if (letter >= "a" && letter <= "z") {
-      return String.fromCharCode(letter.charCodeAt(0) - 96);
-    }
+  const shift = Boolean(event.shiftKey);
+  const alt = Boolean(event.altKey);
+  const ctrl = Boolean(event.ctrlKey);
+  const modNum = 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (ctrl ? 4 : 0);
+
+  if (key === "Backspace") {
+    if (alt && ctrl) return "\u001b\u0008";
+    if (alt) return "\u001b\u007f";
+    if (ctrl) return "\u0008";
+    return "\u007f";
   }
-  if (event.altKey && !event.ctrlKey && key.length === 1) return `\u001b${key}`;
-  if (event.ctrlKey || event.altKey) return null;
-  if (key === "Enter") return "\r";
-  if (key === "Backspace") return "\u007f";
-  if (key === "Tab") return event.shiftKey ? "\u001b[Z" : "\t";
-  if (key === "Escape") return "\u001b";
-  if (key === "ArrowUp") return "\u001b[A";
-  if (key === "ArrowDown") return "\u001b[B";
-  if (key === "ArrowRight") return "\u001b[C";
-  if (key === "ArrowLeft") return "\u001b[D";
-  if (key === "Home") return "\u001b[H";
-  if (key === "End") return "\u001b[F";
-  if (key === "Delete") return "\u001b[3~";
-  if (key === "PageUp") return "\u001b[5~";
-  if (key === "PageDown") return "\u001b[6~";
+  if (key === "Enter") {
+    return alt && !ctrl ? "\u001b\r" : "\r";
+  }
+  if (key === "Tab") {
+    if (alt) return null;
+    if (shift && !ctrl) return "\u001b[Z";
+    return "\t";
+  }
+  if (key === "Escape") {
+    return alt && !ctrl ? "\u001b\u001b" : "\u001b";
+  }
+
+  const cursorMap = {
+    ArrowUp: "A",
+    ArrowDown: "B",
+    ArrowRight: "C",
+    ArrowLeft: "D",
+    Home: "H",
+    End: "F",
+  };
+  if (cursorMap[key]) {
+    const code = cursorMap[key];
+    if (modNum > 1) return `\u001b[1;${modNum}${code}`;
+    return remoteAppCursor ? `\u001bO${code}` : `\u001b[${code}`;
+  }
+
+  const tildeMap = {
+    Insert: 2,
+    Delete: 3,
+    PageUp: 5,
+    PageDown: 6,
+    F5: 15,
+    F6: 17,
+    F7: 18,
+    F8: 19,
+    F9: 20,
+    F10: 21,
+    F11: 23,
+    F12: 24,
+  };
+  if (tildeMap[key] !== undefined) {
+    const code = tildeMap[key];
+    return modNum > 1 ? `\u001b[${code};${modNum}~` : `\u001b[${code}~`;
+  }
+
+  const ss3Map = { F1: "P", F2: "Q", F3: "R", F4: "S" };
+  if (ss3Map[key]) {
+    const code = ss3Map[key];
+    return modNum > 1 ? `\u001b[1;${modNum}${code}` : `\u001bO${code}`;
+  }
+
+  if (ctrl && !alt && key.length === 1) {
+    const lower = key.toLowerCase();
+    if (shift && (lower === "c" || lower === "v")) return null;
+    if (key === " " || key === "@") return "\u0000";
+    if (lower >= "a" && lower <= "z") {
+      return String.fromCharCode(lower.charCodeAt(0) - 96);
+    }
+    if (key === "[") return "\u001b";
+    if (key === "\\") return "\u001c";
+    if (key === "]") return "\u001d";
+    if (key === "^" || key === "6") return "\u001e";
+    if (key === "_" || key === "-" || key === "/") return "\u001f";
+    return null;
+  }
+  if (alt && !ctrl && key.length === 1) return `\u001b${key}`;
+  if (ctrl || alt) return null;
   if (key.length === 1) return key;
   return null;
 }
@@ -1130,6 +1232,8 @@ async function selectPane(tabId, paneId) {
   remoteSizeSynced = false;
   manualSizeOverride = false;
   remoteBracketedPaste = false;
+  remoteCursorVisible = true;
+  remoteAppCursor = false;
   lastSnapshotText = null;
   stickToBottom = true;
   updateJumpBottomButton();
@@ -1195,6 +1299,8 @@ function connectWebSocket(gen, attempt) {
       afterTurn(async () => {
         if (gen !== generation) return;
         remoteBracketedPaste = Boolean(msg.bracketed_paste);
+        remoteCursorVisible = msg.cursor_visible !== false;
+        remoteAppCursor = Boolean(msg.app_cursor);
         lastSnapshotText = typeof msg.text === "string" ? msg.text : null;
         applyRemoteSize(msg.cols, msg.rows);
         term.reset();
@@ -1216,6 +1322,7 @@ function connectWebSocket(gen, attempt) {
       afterTurn(async () => {
         if (gen !== generation) return;
         if (msg.data) {
+          updateTerminalModesFromAnsi(msg.data);
           await new Promise((resolve) => term.write(msg.data, resolve));
           syncStageWidth();
           syncStageHeight();

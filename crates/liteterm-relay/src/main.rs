@@ -76,9 +76,11 @@ struct DeviceTunnel {
 }
 
 impl DeviceTunnel {
-    fn allow_bytes(&self, bytes: usize, limit_kbps: usize) -> bool {
+    /// 温和限速：返回发送该帧前需要等待的时长；单帧超出每秒窗口时允许在空窗立即放行，
+    /// 绝不静默丢弃终端快照或尾帧（避免 TUI 恢复历史时丢失底部输入框）。
+    fn throttle_delay(&self, bytes: usize, limit_kbps: usize) -> Duration {
         if limit_kbps == 0 {
-            return true;
+            return Duration::ZERO;
         }
         let max_per_sec = limit_kbps.saturating_mul(1024);
         let now = Instant::now();
@@ -86,15 +88,31 @@ impl DeviceTunnel {
             .bandwidth
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(early) = bucket.window_start.checked_duration_since(now) {
+            if bucket.bytes_in_window.saturating_add(bytes) <= max_per_sec {
+                bucket.bytes_in_window = bucket.bytes_in_window.saturating_add(bytes);
+                return early;
+            }
+            let wait = early + Duration::from_secs(1);
+            bucket.window_start = now + wait;
+            bucket.bytes_in_window = bytes;
+            return wait;
+        }
         if now.saturating_duration_since(bucket.window_start) >= Duration::from_secs(1) {
             bucket.window_start = now;
             bucket.bytes_in_window = 0;
         }
-        if bucket.bytes_in_window.saturating_add(bytes) > max_per_sec {
-            return false;
+        if bucket.bytes_in_window == 0
+            || bucket.bytes_in_window.saturating_add(bytes) <= max_per_sec
+        {
+            bucket.bytes_in_window = bucket.bytes_in_window.saturating_add(bytes);
+            return Duration::ZERO;
         }
-        bucket.bytes_in_window = bucket.bytes_in_window.saturating_add(bytes);
-        true
+        let elapsed = now.saturating_duration_since(bucket.window_start);
+        let wait = Duration::from_secs(1).saturating_sub(elapsed);
+        bucket.window_start = now + wait;
+        bucket.bytes_in_window = bytes;
+        wait
     }
 }
 
@@ -114,7 +132,7 @@ fn parse_args() -> RelayConfig {
         .filter(|v| !v.trim().is_empty());
     let mut max_devices: usize = 200;
     let mut max_ws_per_device: usize = 6;
-    let mut rate_limit_kbps: usize = 256;
+    let mut rate_limit_kbps: usize = 1024;
     let mut blocklist = HashSet::new();
 
     let args: Vec<String> = std::env::args().collect();
@@ -172,7 +190,7 @@ fn parse_args() -> RelayConfig {
                        --token <SECRET>           可选接入邀请码（留空则允许所有 LiteTerm 免注册接入）\n\
                        --max-devices <N>          最大同时在线电脑数（默认 200）\n\
                        --max-ws-per-device <N>    每台电脑最大并发浏览器 WS 数（默认 6）\n\
-                       --rate-limit-kbps <KB/S>   每台电脑限速 KB/s（默认 256，0 不限速）\n\
+                       --rate-limit-kbps <KB/S>   每台电脑限速 KB/s（默认 1024，0 不限速）\n\
                        --blocklist <ID1,ID2>      封禁的设备 ID 列表"
                 );
                 std::process::exit(0);
@@ -448,8 +466,9 @@ async fn handle_device_tunnel(socket: WebSocket, state: RelayState) {
                 }
             }
             RelayClientMsg::WsText { stream_id, data } => {
-                if !tunnel.allow_bytes(data.len(), state.config.rate_limit_kbps) {
-                    continue;
+                let wait = tunnel.throttle_delay(data.len(), state.config.rate_limit_kbps);
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
                 }
                 let sender = tunnel
                     .active_ws
@@ -458,7 +477,7 @@ async fn handle_device_tunnel(socket: WebSocket, state: RelayState) {
                     .get(&stream_id)
                     .cloned();
                 if let Some(tx) = sender {
-                    let _ = tx.try_send(data);
+                    let _ = tokio::time::timeout(Duration::from_millis(150), tx.send(data)).await;
                 }
             }
             RelayClientMsg::WsClose { stream_id, .. } => {

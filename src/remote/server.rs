@@ -886,6 +886,86 @@ async fn read_tab(
     }
 }
 
+/// 兼容公网中转 256 KB/s 固定 1 秒限速窗口：设备侧主动把中转 WebSocket 推送控制在安全预算内，
+/// 爆发输出（如 agy /resume）超限时折叠过渡帧并在窗口刷新后自动补发紧凑最新快照，
+/// 避免中转静默丢掉尾部最新内容与 TUI 输入框。
+const TUNNELED_WS_WINDOW_BUDGET_BYTES: usize = 180 * 1024;
+const TUNNELED_WS_SNAPSHOT_MAX_BYTES: usize = 160 * 1024;
+const DIRECT_WS_SNAPSHOT_MAX_BYTES: usize = 512 * 1024;
+const TUNNELED_RESYNC_QUIET_DELAY: Duration = Duration::from_millis(220);
+const TUNNELED_WINDOW_RESET_MARGIN: Duration = Duration::from_millis(60);
+
+struct PendingResync {
+    lines: usize,
+    deadline: tokio::time::Instant,
+    hard_cap: tokio::time::Instant,
+}
+
+impl PendingResync {
+    fn schedule(lines: usize, deadline: tokio::time::Instant) -> Self {
+        Self {
+            lines,
+            deadline,
+            hard_cap: deadline + Duration::from_millis(350),
+        }
+    }
+}
+
+struct TunnelSendBudget {
+    enabled: bool,
+    window_start: tokio::time::Instant,
+    bytes_in_window: usize,
+}
+
+impl TunnelSendBudget {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            window_start: tokio::time::Instant::now(),
+            bytes_in_window: 0,
+        }
+    }
+
+    fn refresh(&mut self, now: tokio::time::Instant) {
+        if now.saturating_duration_since(self.window_start) >= Duration::from_secs(1) {
+            self.window_start = now;
+            self.bytes_in_window = 0;
+        }
+    }
+
+    fn try_consume(&mut self, bytes: usize) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        let now = tokio::time::Instant::now();
+        self.refresh(now);
+        if self.bytes_in_window.saturating_add(bytes) > TUNNELED_WS_WINDOW_BUDGET_BYTES {
+            return false;
+        }
+        self.bytes_in_window = self.bytes_in_window.saturating_add(bytes);
+        true
+    }
+
+    fn consume_snapshot(&mut self, bytes: usize) {
+        if !self.enabled {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        self.refresh(now);
+        self.bytes_in_window = self.bytes_in_window.saturating_add(bytes);
+    }
+
+    fn next_window_deadline(&mut self) -> tokio::time::Instant {
+        let now = tokio::time::Instant::now();
+        self.refresh(now);
+        if self.bytes_in_window == 0 {
+            now
+        } else {
+            self.window_start + Duration::from_secs(1) + TUNNELED_WINDOW_RESET_MARGIN
+        }
+    }
+}
+
 fn snapshot_to_json(tab_id: &str, pane_id: &str, snap: &api::PaneSnapshot) -> serde_json::Value {
     serde_json::json!({
         "type": "snapshot",
@@ -904,6 +984,60 @@ fn snapshot_to_json(tab_id: &str, pane_id: &str, snap: &api::PaneSnapshot) -> se
         "ansi": snap.ansi,
         "text": snap.text,
     })
+}
+
+/// WebSocket 推送的紧凑快照：前端 xterm.js 直接消费 `ansi` 并从缓冲区提取阅读文本，
+/// 省略冗余的 `text` 副本，并按目标字节上限逐级收缩历史行数，优先确保当前屏（最新输出与输入框）必达。
+fn ws_snapshot_to_json(tab_id: &str, pane_id: &str, snap: &api::PaneSnapshot) -> serde_json::Value {
+    serde_json::json!({
+        "type": "snapshot",
+        "tab_id": tab_id,
+        "pane_id": pane_id,
+        "cols": snap.cols,
+        "rows": snap.rows,
+        "cursor_col": snap.cursor_col,
+        "cursor_row": snap.cursor_row,
+        "cursor_visible": snap.cursor_visible,
+        "alt_screen": snap.alt_screen,
+        "app_cursor": snap.app_cursor,
+        "bracketed_paste": snap.bracketed_paste,
+        "stream_id": snap.stream_id,
+        "cursor": snap.cursor,
+        "ansi": snap.ansi,
+    })
+}
+
+fn build_ws_snapshot_payload(
+    outputs: &api::OutputRegistry,
+    tab_id: &str,
+    pane_id: &str,
+    requested_history: usize,
+    max_bytes: usize,
+) -> Result<(u64, u64, String), api::ApiError> {
+    let mut candidates = Vec::with_capacity(5);
+    candidates.push(requested_history);
+    for fallback in [200, 80, 20, 0] {
+        if fallback < requested_history {
+            candidates.push(fallback);
+        }
+    }
+    let mut last_payload = None;
+    for lines in candidates {
+        let snap = outputs.snapshot(tab_id, pane_id, lines)?;
+        let payload = ws_snapshot_to_json(tab_id, pane_id, &snap).to_string();
+        if payload.len() <= max_bytes || lines == 0 {
+            return Ok((snap.stream_id, snap.cursor, payload));
+        }
+        last_payload = Some((snap.stream_id, snap.cursor, payload));
+    }
+    match last_payload {
+        Some(item) => Ok(item),
+        None => {
+            let snap = outputs.snapshot(tab_id, pane_id, 0)?;
+            let payload = ws_snapshot_to_json(tab_id, pane_id, &snap).to_string();
+            Ok((snap.stream_id, snap.cursor, payload))
+        }
+    }
 }
 
 async fn snapshot_tab(
@@ -1222,6 +1356,7 @@ async fn run_direct_ws(
         tab_id,
         pane_id,
         history_lines,
+        false,
         rx,
         in_rx,
         out_tx,
@@ -1323,6 +1458,7 @@ pub async fn open_tunneled_ws(
         tab_id,
         pane_id,
         history_lines,
+        true,
         rx,
         in_rx,
         out_tx,
@@ -1338,6 +1474,7 @@ async fn run_terminal_ws_core(
     tab_id: String,
     pane_id: String,
     default_history_lines: usize,
+    tunneled: bool,
     mut rx: tokio::sync::broadcast::Receiver<api::StreamEvent>,
     mut in_rx: mpsc::Receiver<String>,
     out_tx: mpsc::Sender<String>,
@@ -1345,32 +1482,42 @@ async fn run_terminal_ws_core(
 ) {
     let mut revocation_rx = state.sessions.subscribe_revocations();
     let mut utf8 = Utf8Chunker::default();
-    let (mut current_stream_id, mut last_sent_cursor) =
-        match state
-            .outputs
-            .snapshot(&tab_id, &pane_id, default_history_lines)
-        {
-            Ok(snap) => {
-                let text = snapshot_to_json(&tab_id, &pane_id, &snap).to_string();
-                if out_tx.send(text).await.is_err() {
-                    return;
-                }
-                (snap.stream_id, snap.cursor)
-            }
-            Err(error) => {
-                let _ = out_tx
-                    .send(
-                        serde_json::json!({
-                            "type": "error",
-                            "code": error.code(),
-                            "error": error.message(),
-                        })
-                        .to_string(),
-                    )
-                    .await;
+    let snapshot_max_bytes = if tunneled {
+        TUNNELED_WS_SNAPSHOT_MAX_BYTES
+    } else {
+        DIRECT_WS_SNAPSHOT_MAX_BYTES
+    };
+    let mut budget = TunnelSendBudget::new(tunneled);
+    let mut pending_resync: Option<PendingResync> = None;
+
+    let (mut current_stream_id, mut last_sent_cursor) = match build_ws_snapshot_payload(
+        &state.outputs,
+        &tab_id,
+        &pane_id,
+        default_history_lines,
+        snapshot_max_bytes,
+    ) {
+        Ok((stream_id, cursor, text)) => {
+            budget.consume_snapshot(text.len());
+            if out_tx.send(text).await.is_err() {
                 return;
             }
-        };
+            (stream_id, cursor)
+        }
+        Err(error) => {
+            let _ = out_tx
+                .send(
+                    serde_json::json!({
+                        "type": "error",
+                        "code": error.code(),
+                        "error": error.message(),
+                    })
+                    .to_string(),
+                )
+                .await;
+            return;
+        }
+    };
 
     loop {
         tokio::select! {
@@ -1389,6 +1536,33 @@ async fn run_terminal_ws_core(
                     break;
                 }
             }
+            _ = async {
+                match pending_resync.as_ref() {
+                    Some(resync) => tokio::time::sleep_until(resync.deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                if let Some(resync) = pending_resync.take() {
+                    utf8.clear();
+                    match build_ws_snapshot_payload(
+                        &state.outputs,
+                        &tab_id,
+                        &pane_id,
+                        resync.lines,
+                        snapshot_max_bytes,
+                    ) {
+                        Ok((stream_id, cursor, payload)) => {
+                            current_stream_id = stream_id;
+                            last_sent_cursor = cursor;
+                            budget.consume_snapshot(payload.len());
+                            if out_tx.send(payload).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
             event = rx.recv() => {
                 match event {
                     Ok(api::StreamEvent::Output { stream_id, cursor, data }) => {
@@ -1405,6 +1579,12 @@ async fn run_terminal_ws_core(
                             &data[..]
                         };
                         last_sent_cursor = cursor;
+                        if let Some(resync) = pending_resync.as_mut() {
+                            // 爆发输出折叠期间跳过过渡帧，把静默补发延后但不超过固定硬上限，避免持续输出饿死快照。
+                            let quiet = tokio::time::Instant::now() + TUNNELED_RESYNC_QUIET_DELAY;
+                            resync.deadline = resync.deadline.max(quiet.min(resync.hard_cap));
+                            continue;
+                        }
                         let text = utf8.push(slice);
                         if !text.is_empty() {
                             let payload = serde_json::json!({
@@ -1414,8 +1594,17 @@ async fn run_terminal_ws_core(
                                 "data": text,
                             })
                             .to_string();
-                            if out_tx.send(payload).await.is_err() {
-                                break;
+                            if budget.try_consume(payload.len()) {
+                                if out_tx.send(payload).await.is_err() {
+                                    break;
+                                }
+                            } else {
+                                // 超过中转单秒安全预算：停止发过渡帧，等新窗口到来后直接下发最新紧凑快照。
+                                utf8.clear();
+                                let quiet = tokio::time::Instant::now() + TUNNELED_RESYNC_QUIET_DELAY;
+                                let deadline = budget.next_window_deadline().max(quiet);
+                                pending_resync =
+                                    Some(PendingResync::schedule(default_history_lines, deadline));
                             }
                         }
                     }
@@ -1452,16 +1641,27 @@ async fn run_terminal_ws_core(
                     }
                     Err(RecvError::Lagged(_)) => {
                         utf8.clear();
-                        match state.outputs.snapshot(&tab_id, &pane_id, default_history_lines) {
-                            Ok(snap) => {
-                                current_stream_id = snap.stream_id;
-                                last_sent_cursor = snap.cursor;
-                                if out_tx
-                                    .send(snapshot_to_json(&tab_id, &pane_id, &snap).to_string())
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
+                        match build_ws_snapshot_payload(
+                            &state.outputs,
+                            &tab_id,
+                            &pane_id,
+                            default_history_lines,
+                            snapshot_max_bytes,
+                        ) {
+                            Ok((stream_id, cursor, payload)) => {
+                                if budget.try_consume(payload.len()) {
+                                    current_stream_id = stream_id;
+                                    last_sent_cursor = cursor;
+                                    pending_resync = None;
+                                    if out_tx.send(payload).await.is_err() {
+                                        break;
+                                    }
+                                } else {
+                                    let deadline = budget.next_window_deadline();
+                                    pending_resync = Some(PendingResync::schedule(
+                                        default_history_lines,
+                                        deadline,
+                                    ));
                                 }
                             }
                             Err(_) => break,
@@ -1508,15 +1708,23 @@ async fn run_terminal_ws_core(
                         let lines = history_lines
                             .unwrap_or(default_history_lines)
                             .min(api::MAX_SNAPSHOT_HISTORY_LINES);
-                        if let Ok(snap) = state.outputs.snapshot(&tab_id, &pane_id, lines) {
-                            current_stream_id = snap.stream_id;
-                            last_sent_cursor = snap.cursor;
-                            if out_tx
-                                .send(snapshot_to_json(&tab_id, &pane_id, &snap).to_string())
-                                .await
-                                .is_err()
-                            {
-                                break;
+                        if let Ok((stream_id, cursor, payload)) = build_ws_snapshot_payload(
+                            &state.outputs,
+                            &tab_id,
+                            &pane_id,
+                            lines,
+                            snapshot_max_bytes,
+                        ) {
+                            if budget.try_consume(payload.len()) {
+                                current_stream_id = stream_id;
+                                last_sent_cursor = cursor;
+                                pending_resync = None;
+                                if out_tx.send(payload).await.is_err() {
+                                    break;
+                                }
+                            } else {
+                                let deadline = budget.next_window_deadline();
+                                pending_resync = Some(PendingResync::schedule(lines, deadline));
                             }
                         }
                     }
