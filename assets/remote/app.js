@@ -216,6 +216,7 @@ function ensureTerminal() {
   let lastComposition = 0;
   let lastFallbackCommitText = "";
   let lastFallbackCommitAt = 0;
+  let lastMiddleClickAt = 0;
   termComposing = false;
   termSyncedValue = "";
 
@@ -223,6 +224,17 @@ function ensureTerminal() {
     if (!text) return;
     enqueue(text);
     revealCursor();
+  }
+
+  function sendPasteText(raw) {
+    if (!raw) return;
+    const normalized = raw.replace(/\r\n/g, "\n");
+    const hasNewline = normalized.includes("\n") || normalized.includes("\r");
+    const payload = hasNewline && remoteBracketedPaste
+      ? `\u001b[200~${normalized.replace(/\u001b\[20[01]~/g, "")}\u001b[201~`
+      : normalized.replace(/\n/g, "\r");
+    resetFieldBuffer();
+    sendDirect(payload);
   }
 
   function resetFieldBuffer() {
@@ -320,6 +332,10 @@ function ensureTerminal() {
 
   field.addEventListener("input", (event) => {
     const type = event.inputType || "";
+    if (type === "insertFromPaste" && lastMiddleClickAt > 0 && performance.now() - lastMiddleClickAt < 180) {
+      resetFieldBuffer();
+      return;
+    }
     if (termComposing || field.dataset.composing || type === "insertCompositionText" || type === "deleteCompositionText") {
       return;
     }
@@ -374,10 +390,84 @@ function ensureTerminal() {
     resetFieldBuffer();
   });
   let mouseDownPos = null;
-  screen.addEventListener("mousedown", (event) => {
-    mouseDownPos = { x: event.clientX, y: event.clientY };
+  let lastSelectedText = "";
+  let middleClickPasting = false;
+
+  term.onSelectionChange(() => {
+    if (!term || !term.hasSelection()) return;
+    const selected = term.getSelection();
+    if (selected) {
+      lastSelectedText = selected;
+    }
   });
+
+  async function pasteFromMiddleClick() {
+    if (middleClickPasting) return;
+    middleClickPasting = true;
+    try {
+      const activeSelection = term && term.hasSelection() ? term.getSelection() : "";
+      if (activeSelection) {
+        lastSelectedText = activeSelection;
+        sendPasteText(activeSelection);
+        term.focus();
+        return;
+      }
+      let clipText = "";
+      if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
+        try {
+          clipText = await navigator.clipboard.readText();
+        } catch (_error) {
+          // 未授予剪贴板读取权限或非安全上下文时回退到最近一次终端选区。
+        }
+      }
+      const text = clipText || lastSelectedText;
+      if (text) {
+        sendPasteText(text);
+      }
+      term.focus();
+    } finally {
+      middleClickPasting = false;
+    }
+  }
+
+  // 捕获阶段拦截滚轮中键：阻止 Windows Chrome 自动滚动与 Linux Chrome 原生中键重复粘贴，
+  // 对齐 Terminator 选中即复制 + 中键粘贴行为。
+  screen.addEventListener("mousedown", (event) => {
+    if (event.button === 1) {
+      event.preventDefault();
+      event.stopPropagation();
+      lastMiddleClickAt = performance.now();
+      pasteFromMiddleClick();
+      return;
+    }
+    if (event.button === 0) {
+      mouseDownPos = { x: event.clientX, y: event.clientY };
+    }
+  }, { capture: true });
   screen.addEventListener("mouseup", (event) => {
+    if (event.button === 1) {
+      event.preventDefault();
+      event.stopPropagation();
+      lastMiddleClickAt = performance.now();
+    }
+  }, { capture: true });
+  screen.addEventListener("auxclick", (event) => {
+    if (event.button === 1) {
+      event.preventDefault();
+      event.stopPropagation();
+      lastMiddleClickAt = performance.now();
+    }
+  }, { capture: true });
+  screen.addEventListener("mouseup", (event) => {
+    if (event.button !== 0) return;
+    const selected = term && term.hasSelection() ? term.getSelection() : "";
+    if (selected) {
+      lastSelectedText = selected;
+      // 仅使用异步 Clipboard API 静默同步系统剪贴板，避免 execCommand 抢焦点破坏选区高亮。
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        navigator.clipboard.writeText(selected).catch(() => {});
+      }
+    }
     if (!mouseDownPos) return;
     const dx = Math.abs(event.clientX - mouseDownPos.x);
     const dy = Math.abs(event.clientY - mouseDownPos.y);
@@ -400,11 +490,16 @@ function ensureTerminal() {
     requestAnimationFrame(syncStickToBottom);
   }, { passive: true });
   screen.addEventListener("paste", (event) => {
+    // Linux X11 Chromium 在中键释放后仍可能对聚焦 textarea 补发一次原生 paste，去重忽略。
+    if (lastMiddleClickAt > 0 && performance.now() - lastMiddleClickAt < 180) {
+      event.preventDefault();
+      resetFieldBuffer();
+      return;
+    }
     const text = event.clipboardData && event.clipboardData.getData("text");
     if (!text) return;
     event.preventDefault();
-    resetFieldBuffer();
-    sendDirect(text);
+    sendPasteText(text);
   });
   fitRows();
   term.focus();
