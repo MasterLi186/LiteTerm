@@ -242,6 +242,45 @@ pub fn start_worker_for_pane(
                         result,
                     });
                 }
+                SftpCommand::UploadClipboardImage {
+                    session: command_session,
+                    remote_dir,
+                    source,
+                } => {
+                    let result =
+                        with_current_completion_session(&session, &command_session, || {
+                            let prepared = crate::clipboard_image::prepare_clipboard_image(source)?;
+                            let first_try = match connection.as_ref() {
+                                Ok((_, sftp, _)) => {
+                                    upload_clipboard_image_atomic(sftp, &remote_dir, &prepared)
+                                }
+                                Err(err) => Err(ClipboardUploadError::Retryable(err.clone())),
+                            };
+                            match first_try {
+                                Ok(remote_path) => Ok(remote_path),
+                                Err(ClipboardUploadError::Fatal(msg)) => Err(msg),
+                                Err(ClipboardUploadError::Retryable(_)) => {
+                                    // 长时闲置后后台 SFTP 通道可能已超时断开：静默重连一次再重试上传。
+                                    connection = connect_sftp(&params);
+                                    send_connection_result(&events, &tab_id, &connection);
+                                    match connection.as_ref() {
+                                        Ok((_, sftp, _)) => upload_clipboard_image_atomic(
+                                            sftp,
+                                            &remote_dir,
+                                            &prepared,
+                                        )
+                                        .map_err(ClipboardUploadError::into_message),
+                                        Err(err) => Err(err.clone()),
+                                    }
+                                }
+                            }
+                        });
+                    events.send(SftpEvent::ClipboardImageUploaded {
+                        tab_id: tab_id.clone(),
+                        session: command_session,
+                        result,
+                    });
+                }
             }
         }
     });
@@ -337,6 +376,124 @@ fn ensure_remote_dir(sftp: &ssh2::Sftp, remote_path: &str) -> Result<(), String>
             .mkdir(Path::new(remote_path), 0o755)
             .map_err(|error| format!("无法创建远端目录 {remote_path}: {error}")),
     }
+}
+
+enum ClipboardUploadError {
+    Retryable(String),
+    Fatal(String),
+}
+
+impl ClipboardUploadError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Retryable(msg) | Self::Fatal(msg) => msg,
+        }
+    }
+}
+
+fn ensure_remote_private_paste_dir(
+    sftp: &ssh2::Sftp,
+    remote_dir: &str,
+) -> Result<(), ClipboardUploadError> {
+    let dir_path = Path::new(remote_dir);
+    match sftp.lstat(dir_path) {
+        Ok(stat) => {
+            if stat.file_type().is_symlink() || !stat.is_dir() {
+                return Err(ClipboardUploadError::Fatal(format!(
+                    "远端截图目录异常（非普通目录）: {remote_dir}"
+                )));
+            }
+            // 若共享 /tmp 下的目录权限过宽（可能被他人抢注或误改），尝试收紧为 0700；
+            // 归属他人时 setstat 会失败，从而拒绝向不可信目录写入截图。
+            if stat.perm.is_some_and(|perm| (perm & 0o077) != 0) {
+                let strict = ssh2::FileStat {
+                    size: None,
+                    uid: None,
+                    gid: None,
+                    perm: Some(0o700),
+                    atime: None,
+                    mtime: None,
+                };
+                sftp.setstat(dir_path, strict).map_err(|error| {
+                    ClipboardUploadError::Fatal(format!(
+                        "远端截图目录权限不安全且无法收紧为 0700（{remote_dir}）: {error}"
+                    ))
+                })?;
+            }
+            Ok(())
+        }
+        Err(_) => sftp.mkdir(dir_path, 0o700).map_err(|error| {
+            ClipboardUploadError::Retryable(format!("无法创建远端截图目录 {remote_dir}: {error}"))
+        }),
+    }
+}
+
+fn prune_old_remote_paste_images(sftp: &ssh2::Sftp, remote_dir: &str) {
+    let Ok(entries) = sftp.readdir(Path::new(remote_dir)) else {
+        return;
+    };
+    let mut files: Vec<(String, PathBuf)> = entries
+        .into_iter()
+        .filter_map(|(path, stat)| {
+            if !stat.is_file() {
+                return None;
+            }
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            if name.starts_with(crate::clipboard_image::PASTE_FILE_PREFIX) {
+                Some((name, path))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let max_cached = crate::clipboard_image::MAX_CACHED_PASTE_IMAGES;
+    if files.len() < max_cached {
+        return;
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let remove_count = files.len().saturating_sub(max_cached - 1);
+    for (_, path) in files.into_iter().take(remove_count) {
+        let _ = sftp.unlink(&path);
+    }
+}
+
+fn upload_clipboard_image_atomic(
+    sftp: &ssh2::Sftp,
+    remote_dir: &str,
+    prepared: &crate::clipboard_image::PreparedClipboardImage,
+) -> Result<String, ClipboardUploadError> {
+    ensure_remote_private_paste_dir(sftp, remote_dir)?;
+    prune_old_remote_paste_images(sftp, remote_dir);
+
+    let trimmed_dir = remote_dir.trim_end_matches('/');
+    // 使用包含随机 token 的文件名构造临时文件，避免多实例并发粘贴时临时路径冲突。
+    let temp_path_str = format!("{trimmed_dir}/.{}.tmp", prepared.filename);
+    let target_path_str = format!("{trimmed_dir}/{}", prepared.filename);
+    let temp_path = Path::new(&temp_path_str);
+    let target_path = Path::new(&target_path_str);
+
+    let write_result = (|| -> Result<(), String> {
+        let mut file = sftp
+            .open_mode(
+                temp_path,
+                ssh2::OpenFlags::WRITE | ssh2::OpenFlags::CREATE | ssh2::OpenFlags::TRUNCATE,
+                0o600,
+                ssh2::OpenType::File,
+            )
+            .map_err(|error| format!("无法创建远端截图临时文件: {error}"))?;
+        file.write_all(&prepared.bytes)
+            .map_err(|error| format!("写入远端截图失败: {error}"))?;
+        file.flush()
+            .map_err(|error| format!("刷新远端截图失败: {error}"))?;
+        drop(file);
+        sftp.rename(temp_path, target_path, None)
+            .map_err(|error| format!("提交远端截图文件失败: {error}"))
+    })();
+    if let Err(error) = write_result {
+        let _ = sftp.unlink(temp_path);
+        return Err(ClipboardUploadError::Retryable(error));
+    }
+    Ok(target_path_str)
 }
 
 fn upload_local_path(

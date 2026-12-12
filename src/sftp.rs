@@ -97,6 +97,11 @@ pub enum SftpCommand {
         path: String,
         bytes: Vec<u8>,
     },
+    UploadClipboardImage {
+        session: CompletionSessionKey,
+        remote_dir: String,
+        source: crate::clipboard_image::ClipboardImageSource,
+    },
     Reconnect,
     Shutdown,
 }
@@ -163,6 +168,13 @@ impl std::fmt::Debug for SftpCommand {
                 .field("request_id", request_id)
                 .field("bytes_len", &bytes.len())
                 .finish_non_exhaustive(),
+            Self::UploadClipboardImage {
+                session, source, ..
+            } => formatter
+                .debug_struct("UploadClipboardImage")
+                .field("session", session)
+                .field("source", source)
+                .finish_non_exhaustive(),
             Self::Reconnect => formatter.write_str("Reconnect"),
             Self::Shutdown => formatter.write_str("Shutdown"),
         }
@@ -217,6 +229,11 @@ pub enum SftpEvent {
         request_id: u64,
         result: Result<(), String>,
     },
+    ClipboardImageUploaded {
+        tab_id: String,
+        session: CompletionSessionKey,
+        result: Result<String, String>,
+    },
 }
 
 impl SftpEvent {
@@ -230,13 +247,15 @@ impl SftpEvent {
             Self::Failed { .. } => "Failed",
             Self::CompletionHistoryRead { .. } => "CompletionHistoryRead",
             Self::CompletionCandidateWritten { .. } => "CompletionCandidateWritten",
+            Self::ClipboardImageUploaded { .. } => "ClipboardImageUploaded",
         }
     }
 
     pub fn completion_session(&self) -> Option<&CompletionSessionKey> {
         match self {
             Self::CompletionHistoryRead { session, .. }
-            | Self::CompletionCandidateWritten { session, .. } => Some(session),
+            | Self::CompletionCandidateWritten { session, .. }
+            | Self::ClipboardImageUploaded { session, .. } => Some(session),
             _ => None,
         }
     }
@@ -250,7 +269,8 @@ impl SftpEvent {
             | Self::MutationFinished { tab_id, .. }
             | Self::Failed { tab_id, .. }
             | Self::CompletionHistoryRead { tab_id, .. }
-            | Self::CompletionCandidateWritten { tab_id, .. } => tab_id,
+            | Self::CompletionCandidateWritten { tab_id, .. }
+            | Self::ClipboardImageUploaded { tab_id, .. } => tab_id,
         }
     }
 }

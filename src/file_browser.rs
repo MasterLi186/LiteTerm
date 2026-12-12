@@ -573,7 +573,8 @@ impl FileBrowserState {
                 });
             }
             SftpEvent::CompletionHistoryRead { .. }
-            | SftpEvent::CompletionCandidateWritten { .. } => {}
+            | SftpEvent::CompletionCandidateWritten { .. }
+            | SftpEvent::ClipboardImageUploaded { .. } => {}
         }
     }
 }

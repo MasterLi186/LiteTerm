@@ -548,6 +548,166 @@ impl App {
         }
     }
 
+    pub(super) fn active_tab_is_ssh(&self) -> bool {
+        self.tab_manager
+            .active()
+            .is_some_and(|tab| matches!(tab.tab_type, TabType::Ssh { .. }))
+    }
+
+    /// 从系统剪贴板执行粘贴：
+    /// - SSH 标签页：只要剪贴板里存在图片数据或本地图片文件 URI/路径，就优先走后台 SFTP 上传并把远端路径粘贴进当前分屏；
+    /// - 本地标签页：优先粘贴普通文本，剪贴板无文本但有截图时落盘到本机私有临时目录并贴出路径；
+    /// - `image_only = true`（用于 SSH 下的 `Ctrl+V`）：仅当剪贴板命中图片时消费按键，普通文本/空剪贴板返回 `false` 放行原始 `Ctrl+V`。
+    pub(super) fn paste_from_clipboard(&mut self, image_only: bool) -> bool {
+        if self.active_tab_can_restart() {
+            return false;
+        }
+        let target = self
+            .tab_manager
+            .active()
+            .filter(|tab| {
+                tab.tab_type.is_terminal() && !matches!(tab.tab_type, TabType::Recording { .. })
+            })
+            .and_then(|tab| {
+                let pane_id = tab.active_pane_id().to_string();
+                let pane = tab.pane(&pane_id)?;
+                let is_local = matches!(&tab.tab_type, TabType::Local { .. });
+                let ssh_user = match &tab.tab_type {
+                    TabType::Ssh { params, .. } => Some(params.user.clone()),
+                    _ => None,
+                };
+                Some((
+                    tab.id.clone(),
+                    pane_id,
+                    pane.completion.session().clone(),
+                    is_local,
+                    ssh_user,
+                ))
+            });
+        let Some((tab_id, pane_id, session, is_local, ssh_user)) = target else {
+            return false;
+        };
+        let is_ssh = ssh_user.is_some();
+        if image_only && !is_ssh {
+            return false;
+        }
+        let Some(clipboard) = self.clipboard.as_mut() else {
+            return false;
+        };
+        let payload = clipboard_image::read_clipboard_paste_payload(clipboard, is_ssh);
+        match payload {
+            clipboard_image::ClipboardPastePayload::Image(source) => {
+                if let Some(ssh_user) = ssh_user {
+                    self.prepare_for_terminal_user_input();
+                    let remote_dir = clipboard_image::paste_directory_for_user(&ssh_user);
+                    let dispatched = self.sftp_workers.get(&pane_id).and_then(|worker| {
+                        (worker.tab_id() == tab_id
+                            && worker.pane_id() == pane_id
+                            && worker.session() == &session)
+                            .then_some(worker)
+                    });
+                    match dispatched {
+                        Some(worker) => {
+                            if let Err(error) =
+                                worker.send(sftp::SftpCommand::UploadClipboardImage {
+                                    session,
+                                    remote_dir,
+                                    source,
+                                })
+                            {
+                                self.terminal_notice =
+                                    Some(bounded_notice("截图粘贴上传失败：", &error));
+                            }
+                        }
+                        None => {
+                            self.terminal_notice =
+                                Some("SSH 尚未建立 SFTP 通道，暂无法上传剪贴板截图".into());
+                        }
+                    }
+                    return true;
+                }
+                if !is_local {
+                    // 串口等非本地/非 SSH 会话无法读取宿主机 /tmp 文件，直接忽略纯图片粘贴。
+                    return false;
+                }
+                self.prepare_for_terminal_user_input();
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    let result = clipboard_image::save_local_clipboard_image(source);
+                    let _ = proxy.send_event(UserEvent::ClipboardImageSaved {
+                        tab_id,
+                        pane_id,
+                        session,
+                        result,
+                    });
+                });
+                true
+            }
+            clipboard_image::ClipboardPastePayload::Text(text) if !image_only => {
+                self.scroll_active_terminal_to_bottom();
+                self.write_active_user_paste(&text);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 向指定 `(tab_id, pane_id, session)` 粘贴文本（用于异步图片上传/保存完成后精准回填原分屏，防串屏）。
+    pub(super) fn write_pane_user_paste(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        session: &CompletionSessionKey,
+        input: &str,
+    ) {
+        let Some(tab_index) = self.tab_manager.find_by_id(tab_id) else {
+            return;
+        };
+        let is_active_target = tab_index == self.tab_manager.active_idx
+            && self
+                .tab_manager
+                .tabs
+                .get(tab_index)
+                .is_some_and(|tab| tab.active_pane_id() == pane_id);
+        if is_active_target {
+            self.invalidate_completion_popup_snapshot();
+        }
+        let Some(tab) = self.tab_manager.tabs.get_mut(tab_index) else {
+            return;
+        };
+        if !tab.tab_type.is_terminal() || matches!(tab.tab_type, TabType::Recording { .. }) {
+            return;
+        }
+        let Some(pane) = tab.pane_mut(pane_id) else {
+            return;
+        };
+        if pane.completion.session() != session {
+            return;
+        }
+        let terminal = pane.terminal.clone();
+        let mut terminal = terminal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !terminal.completion_surface_safe() {
+            pane.completion.pause_surface_tracking();
+            terminal.write_paste(input);
+            return;
+        }
+        pane.completion.resume_surface_tracking();
+        let mut popup_slot = if is_active_target {
+            self.completion_popup_snapshot.take()
+        } else {
+            None
+        };
+        let effect =
+            apply_completion_user_input_state(&mut pane.completion, &mut popup_slot, input);
+        if is_active_target {
+            self.completion_popup_snapshot = popup_slot;
+        }
+        apply_completion_prompt_effect(&mut terminal, effect);
+        terminal.write_paste(input);
+    }
+
     pub(super) fn write_active_user_input(&mut self, input: &str) {
         self.write_active_terminal_input(input, false);
     }

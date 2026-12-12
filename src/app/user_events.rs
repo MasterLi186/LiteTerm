@@ -300,6 +300,19 @@ impl App {
                     &tab_id, &pane_id, &session, request_id, result,
                 );
             }
+            UserEvent::ClipboardImageSaved {
+                tab_id,
+                pane_id,
+                session,
+                result,
+            } => match result {
+                Ok(local_path) => {
+                    self.write_pane_user_paste(&tab_id, &pane_id, &session, &local_path);
+                }
+                Err(error) => {
+                    self.terminal_notice = Some(bounded_notice("截图粘贴保存失败：", &error));
+                }
+            },
             UserEvent::Zmodem {
                 tab_id,
                 pane_id,
@@ -491,6 +504,17 @@ impl App {
                             &tab_id, &pane_id, &session, request_id, result,
                         );
                     }
+                    sftp::SftpEvent::ClipboardImageUploaded {
+                        session, result, ..
+                    } => match result {
+                        Ok(remote_path) => {
+                            self.write_pane_user_paste(&tab_id, &pane_id, &session, &remote_path);
+                        }
+                        Err(error) => {
+                            self.terminal_notice =
+                                Some(bounded_notice("截图粘贴上传失败：", &error));
+                        }
+                    },
                     event => {
                         let drag_upload_failure = match &event {
                             sftp::SftpEvent::TransferFinished { result, .. }

@@ -264,13 +264,7 @@ impl App {
                     }
                 }
                 "paste" => {
-                    let text = self
-                        .clipboard
-                        .as_mut()
-                        .and_then(|clipboard| clipboard.get_text().ok());
-                    if let Some(text) = text {
-                        self.write_active_user_paste(&text);
-                    }
+                    self.paste_from_clipboard(false);
                 }
                 "select_all" => {
                     // 选中整个可见区域

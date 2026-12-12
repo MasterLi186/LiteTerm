@@ -1176,14 +1176,7 @@ impl App {
                                     return;
                                 }
                                 shortcuts::ShortcutAction::Paste => {
-                                    let text = self
-                                        .clipboard
-                                        .as_mut()
-                                        .and_then(|clipboard| clipboard.get_text().ok());
-                                    if let Some(text) = text {
-                                        self.scroll_active_terminal_to_bottom();
-                                        self.write_active_user_paste(&text);
-                                    }
+                                    self.paste_from_clipboard(false);
                                     self.do_render();
                                     return;
                                 }
@@ -1247,6 +1240,21 @@ impl App {
                 // kitty report-all 模式下修饰键本身也要作为按键事件上报。
                 let kitty_all_keys = keyboard_mode.contains(TermMode::REPORT_ALL_KEYS_AS_ESC);
                 if is_modifier_only_key(&event.logical_key) && !kitty_all_keys {
+                    return;
+                }
+
+                // SSH 标签页下按 Ctrl+V 且剪贴板命中图片（或本地图片文件 URI/路径）时，
+                // 自动经 SFTP 上传到远端临时目录并粘贴远端路径（同时兼容 Kitty 键盘协议下的 Claude/Codex/agy）；
+                // 剪贴板为普通文本或空时放行原始 Ctrl+V，不影响 Vim 块选择等终端快捷键。
+                if ctrl
+                    && !shift
+                    && !alt
+                    && !self.modifiers.state().super_key()
+                    && matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyV))
+                    && self.active_tab_is_ssh()
+                    && self.paste_from_clipboard(true)
+                {
+                    self.do_render();
                     return;
                 }
 

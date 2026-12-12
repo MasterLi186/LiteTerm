@@ -24,6 +24,7 @@ mod app_zmodem;
 mod atlas;
 mod bash_integration;
 mod batch_command;
+mod clipboard_image;
 mod command_bar;
 #[cfg(test)]
 mod completion_integration_tests;
@@ -131,6 +132,12 @@ enum UserEvent {
         session: CompletionSessionKey,
         request_id: u64,
         result: Result<(), String>,
+    },
+    ClipboardImageSaved {
+        tab_id: String,
+        pane_id: String,
+        session: CompletionSessionKey,
+        result: Result<String, String>,
     },
     Zmodem {
         tab_id: String,
@@ -275,6 +282,18 @@ impl std::fmt::Debug for UserEvent {
             UserEvent::RecordingLoaded { path, result } => f
                 .debug_struct("RecordingLoaded")
                 .field("path", path)
+                .field("result", &if result.is_ok() { "Ok" } else { "Err" })
+                .finish(),
+            UserEvent::ClipboardImageSaved {
+                tab_id,
+                pane_id,
+                session,
+                result,
+            } => f
+                .debug_struct("ClipboardImageSaved")
+                .field("tab_id", tab_id)
+                .field("pane_id", pane_id)
+                .field("session", session)
                 .field("result", &if result.is_ok() { "Ok" } else { "Err" })
                 .finish(),
             UserEvent::SessionExited {
