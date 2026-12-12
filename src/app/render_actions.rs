@@ -86,11 +86,12 @@ impl App {
             }
             settings_panel::SettingsPanelAction::Apply(new_settings) => {
                 let plan = plan_settings_apply(&self.settings, &new_settings);
+                let remote_changed = self.settings.remote != new_settings.remote;
                 let persisted = persist_and_publish_zmodem_settings(
                     &self.zmodem_settings_source,
                     &new_settings,
                     plan.zmodem_changed,
-                    settings::Settings::save,
+                    |settings| settings.save_from_settings_panel(remote_changed),
                 );
                 if let Err(error) = persisted {
                     self.settings_panel.set_error(error);
@@ -431,7 +432,9 @@ impl App {
                 self.sidebar_width = if visible { self.sidebar.width } else { 0.0 };
                 self.settings.appearance.show_sidebar = visible;
                 self.settings_panel.sync_show_sidebar(visible);
-                if let Err(error) = self.settings.save() {
+                if let Err(error) = self.settings.save_appearance_update(|appearance| {
+                    appearance.show_sidebar = visible;
+                }) {
                     self.terminal_notice = Some(format!("保存侧边栏状态失败：{error}"));
                 }
                 self.sync_terminal_size();

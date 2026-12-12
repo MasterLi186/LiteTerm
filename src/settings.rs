@@ -361,6 +361,27 @@ where
     result
 }
 
+impl RemoteSettings {
+    /// 从独立远程配置文件读取；文件不存在时返回 `Ok(None)` 以便兼容旧版 `native-settings.toml`。
+    pub fn load_from(path: &Path) -> io::Result<Option<Self>> {
+        match fs::read_to_string(path) {
+            Ok(content) => {
+                let remote: RemoteSettings = toml::from_str(&content)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                Ok(Some(remote))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 原子写入独立远程配置文件（Unix 下权限 0600，保护可选的 `relay_token`）。
+    pub fn save_to(&self, path: &Path) -> io::Result<()> {
+        let content = toml::to_string_pretty(self).map_err(io::Error::other)?;
+        atomic_write_with(path, content.as_bytes(), |_| Ok(()))
+    }
+}
+
 impl Settings {
     /// Returns the platform-specific config directory for guishell.
     /// Typically `~/.config/guishell/` on Linux.
@@ -386,11 +407,26 @@ impl Settings {
         Self::config_dir().join("native-settings.toml")
     }
 
+    /// 远程 Web 控制台独立配置文件路径（与 `remote-auth.json` 同级，避免旧版本或多实例写回主配置时误覆盖 `[remote]`）。
+    pub fn remote_config_path() -> PathBuf {
+        Self::config_dir().join("remote-settings.toml")
+    }
+
     /// Load settings from the default config location.
     /// Returns defaults if the file does not exist.
     pub fn load() -> io::Result<Self> {
         let path = Self::config_path();
-        Self::load_from(&path)
+        let mut settings = Self::load_from(&path)?;
+        match RemoteSettings::load_from(&Self::remote_config_path()) {
+            Ok(Some(remote)) => {
+                settings.remote = remote;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                log::warn!("读取独立远程配置文件失败，回退使用主配置中的 [remote]：{error}");
+            }
+        }
+        Ok(settings)
     }
 
     /// Load settings from a specific path.
@@ -417,6 +453,41 @@ impl Settings {
     pub fn save(&self) -> io::Result<()> {
         let path = Self::config_path();
         self.save_to(&path)
+    }
+
+    /// 保存设置面板修改：仅在远程配置实际变化（或首次迁移非默认远程配置）时写入独立 `remote-settings.toml`，
+    /// 并在未改动远程配置时保留磁盘上其他实例已保存的最新 `[remote]` 段，避免多实例互相覆盖。
+    pub fn save_from_settings_panel(&self, remote_changed: bool) -> io::Result<()> {
+        let remote_path = Self::remote_config_path();
+        let should_write_remote =
+            remote_changed || (!remote_path.exists() && self.remote != RemoteSettings::default());
+        if should_write_remote {
+            self.remote.save_to(&remote_path)?;
+        }
+        let mut to_save = self.clone();
+        if !remote_changed {
+            if let Ok(Some(disk_remote)) = RemoteSettings::load_from(&remote_path) {
+                to_save.remote = disk_remote;
+            } else if let Ok(disk_settings) = Self::load_from(&Self::config_path()) {
+                to_save.remote = disk_settings.remote;
+            }
+        }
+        to_save.save()
+    }
+
+    /// 局部更新主配置中的外观布局字段（如侧边栏显隐/宽度），先读取磁盘最新配置再写回，
+    /// 避免多实例运行时用过期内存快照覆盖其他实例保存的远程开关、字体或主题。
+    pub fn save_appearance_update(
+        &self,
+        update: impl FnOnce(&mut AppearanceSettings),
+    ) -> io::Result<()> {
+        let path = Self::config_path();
+        let mut latest = match Self::load_from(&path) {
+            Ok(disk) => disk,
+            Err(_) => self.clone(),
+        };
+        update(&mut latest.appearance);
+        latest.save_to(&path)
     }
 
     /// 校正从磁盘加载后的设置，返回用户可见中文警告列表。

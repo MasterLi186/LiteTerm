@@ -849,7 +849,9 @@ impl App {
         if let Some(width) = sidebar_width_commit {
             self.settings.appearance.sidebar_width = width;
             self.settings_panel.sync_sidebar_width(width);
-            if let Err(error) = self.settings.save() {
+            if let Err(error) = self.settings.save_appearance_update(|appearance| {
+                appearance.sidebar_width = width;
+            }) {
                 self.terminal_notice = Some(format!("保存侧边栏宽度失败：{error}"));
             }
         }
