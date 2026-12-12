@@ -468,6 +468,7 @@ impl App {
                 tab_id,
                 pane_id,
                 extension,
+                filename,
                 bytes,
             } => {
                 let prepared =
@@ -523,9 +524,10 @@ impl App {
                         self.next_remote_image_upload_id =
                             self.next_remote_image_upload_id.wrapping_add(1).max(1);
                         let reply_id = self.next_remote_image_upload_id;
-                        let source = clipboard_image::ClipboardImageSource::EncodedBytes {
-                            bytes,
-                            extension,
+                        let source = if let Some(filename) = filename {
+                            clipboard_image::ClipboardImageSource::RawFile { bytes, filename }
+                        } else {
+                            clipboard_image::ClipboardImageSource::EncodedBytes { bytes, extension }
                         };
                         if let Some(ssh_user) = ssh_user {
                             let remote_dir = clipboard_image::paste_directory_for_user(&ssh_user);

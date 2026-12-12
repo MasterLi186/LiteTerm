@@ -169,6 +169,7 @@ pub enum ApiOperation {
         tab_id: String,
         pane_id: Option<String>,
         extension: String,
+        filename: Option<String>,
         bytes: Vec<u8>,
     },
     Close {
@@ -206,12 +207,14 @@ impl fmt::Debug for ApiOperation {
                 tab_id,
                 pane_id,
                 extension,
+                filename,
                 bytes,
             } => f
                 .debug_struct("UploadImage")
                 .field("tab_id", tab_id)
                 .field("pane_id", pane_id)
                 .field("extension", extension)
+                .field("filename", filename)
                 .field("bytes", &format_args!("[REDACTED; {} bytes]", bytes.len()))
                 .finish(),
             Self::Close { tab_id, pane_id } => f

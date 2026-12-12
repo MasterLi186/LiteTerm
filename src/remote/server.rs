@@ -50,9 +50,9 @@ pub const HEADER_HTTPS: &str = "x-liteterm-https";
 const MAX_REMOTE_BODY_BYTES: usize = 64 * 1024;
 const MAX_ACTIVE_REMOTE_WS: usize = 16;
 const WS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
-const MAX_WS_IMAGE_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
-const MAX_WS_IMAGE_CHUNKS: u32 = 512;
-const WS_IMAGE_UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_WS_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
+const MAX_WS_UPLOAD_CHUNKS: u32 = 1024;
+const WS_UPLOAD_TIMEOUT: Duration = Duration::from_secs(45);
 const WS_CONTROL_SEND_TIMEOUT: Duration = Duration::from_millis(500);
 const CSP_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
@@ -636,13 +636,20 @@ async fn resolve_pane(
     }
 }
 
+fn is_remote_terminal_tab(tab: &api::TabDto) -> bool {
+    matches!(tab.kind.as_str(), "local" | "ssh" | "serial")
+}
+
 async fn list_tabs(State(state): State<RemoteAppState>, headers: HeaderMap) -> Response {
     if !is_authenticated(&state, &headers) {
         return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Unauthorized");
     }
     match state.bridge.call(api::ApiOperation::ListTabs).await {
         Ok(api::ApiReply::Tabs(tabs)) => {
-            json_ok(serde_json::to_value(tabs).unwrap_or_else(|_| serde_json::json!([])))
+            // 仅向远程 Web 控制台暴露可交互的终端标签，过滤桌面专属面板（设置、进程、网络、录屏回放）。
+            let remote_tabs: Vec<api::TabDto> =
+                tabs.into_iter().filter(is_remote_terminal_tab).collect();
+            json_ok(serde_json::to_value(remote_tabs).unwrap_or_else(|_| serde_json::json!([])))
         }
         Ok(_) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1247,7 +1254,12 @@ enum WsClientMsg {
     },
     ImageBegin {
         upload_id: String,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
         ext: String,
+        #[serde(default)]
+        filename: Option<String>,
         total_bytes: usize,
         total_chunks: u32,
     },
@@ -1265,9 +1277,14 @@ enum WsClientMsg {
     Ping,
 }
 
+enum PendingWsUploadMode {
+    Image { ext: &'static str },
+    File { filename: String },
+}
+
 struct PendingWsImageUpload {
     upload_id: String,
-    ext: &'static str,
+    mode: PendingWsUploadMode,
     expected_bytes: usize,
     expected_chunks: u32,
     next_index: u32,
@@ -2048,7 +2065,9 @@ async fn run_terminal_ws_core(
                     }
                     WsClientMsg::ImageBegin {
                         upload_id,
+                        kind,
                         ext,
+                        filename,
                         total_bytes,
                         total_chunks,
                     } => {
@@ -2073,7 +2092,7 @@ async fn run_terminal_ws_core(
                                 serde_json::json!({
                                     "type": "image_error",
                                     "upload_id": upload_id,
-                                    "error": "上一张图片仍在上传处理中，请稍候",
+                                    "error": "上一个文件仍在上传处理中，请稍候",
                                 }),
                             )
                             .await
@@ -2082,32 +2101,73 @@ async fn run_terminal_ws_core(
                             }
                             continue;
                         }
-                        let Some(normalized_ext) =
-                            crate::clipboard_image::normalize_image_extension(&ext)
-                        else {
-                            if !send_ws_control_json(
-                                &out_tx,
-                                serde_json::json!({
-                                    "type": "image_error",
-                                    "upload_id": upload_id,
-                                    "error": "不支持的图片格式（支持 PNG / JPG / WebP / GIF / BMP）",
-                                }),
-                            )
-                            .await
-                            {
-                                break;
+                        let mode = match kind.as_deref() {
+                            Some("file") => {
+                                let raw_name = filename.unwrap_or_default();
+                                if raw_name.len() > 256 {
+                                    if !send_ws_control_json(
+                                        &out_tx,
+                                        serde_json::json!({
+                                            "type": "image_error",
+                                            "upload_id": upload_id,
+                                            "error": "文件名过长",
+                                        }),
+                                    )
+                                    .await
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                PendingWsUploadMode::File { filename: raw_name }
                             }
-                            continue;
+                            None | Some("image") => {
+                                let Some(normalized_ext) =
+                                    crate::clipboard_image::normalize_image_extension(&ext)
+                                else {
+                                    if !send_ws_control_json(
+                                        &out_tx,
+                                        serde_json::json!({
+                                            "type": "image_error",
+                                            "upload_id": upload_id,
+                                            "error": "不支持的图片格式（支持 PNG / JPG / WebP / GIF / BMP）",
+                                        }),
+                                    )
+                                    .await
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                };
+                                PendingWsUploadMode::Image {
+                                    ext: normalized_ext,
+                                }
+                            }
+                            Some(_) => {
+                                if !send_ws_control_json(
+                                    &out_tx,
+                                    serde_json::json!({
+                                        "type": "image_error",
+                                        "upload_id": upload_id,
+                                        "error": "不支持的上传类型",
+                                    }),
+                                )
+                                .await
+                                {
+                                    break;
+                                }
+                                continue;
+                            }
                         };
-                        if total_bytes == 0 || total_bytes > MAX_WS_IMAGE_UPLOAD_BYTES {
+                        if total_bytes == 0 || total_bytes > MAX_WS_UPLOAD_BYTES {
                             if !send_ws_control_json(
                                 &out_tx,
                                 serde_json::json!({
                                     "type": "image_error",
                                     "upload_id": upload_id,
                                     "error": format!(
-                                        "图片大小超出限制（最大 {} MB）",
-                                        MAX_WS_IMAGE_UPLOAD_BYTES / (1024 * 1024)
+                                        "文件大小超出限制（最大 {} MB）",
+                                        MAX_WS_UPLOAD_BYTES / (1024 * 1024)
                                     ),
                                 }),
                             )
@@ -2117,13 +2177,13 @@ async fn run_terminal_ws_core(
                             }
                             continue;
                         }
-                        if total_chunks == 0 || total_chunks > MAX_WS_IMAGE_CHUNKS {
+                        if total_chunks == 0 || total_chunks > MAX_WS_UPLOAD_CHUNKS {
                             if !send_ws_control_json(
                                 &out_tx,
                                 serde_json::json!({
                                     "type": "image_error",
                                     "upload_id": upload_id,
-                                    "error": "图片分片数量超出限制",
+                                    "error": "文件分片数量超出限制",
                                 }),
                             )
                             .await
@@ -2134,7 +2194,7 @@ async fn run_terminal_ws_core(
                         }
                         pending_image = Some(PendingWsImageUpload {
                             upload_id: upload_id.clone(),
-                            ext: normalized_ext,
+                            mode,
                             expected_bytes: total_bytes,
                             expected_chunks: total_chunks,
                             next_index: 0,
@@ -2271,21 +2331,27 @@ async fn run_terminal_ws_core(
                             }
                             continue;
                         }
-                        if !crate::clipboard_image::has_valid_image_magic(&pending.bytes) {
-                            if !send_ws_control_json(
-                                &out_tx,
-                                serde_json::json!({
-                                    "type": "image_error",
-                                    "upload_id": upload_id,
-                                    "error": "文件内容不是有效的图片格式",
-                                }),
-                            )
-                            .await
-                            {
-                                break;
+                        let (extension, filename) = match pending.mode {
+                            PendingWsUploadMode::Image { ext } => {
+                                if !crate::clipboard_image::has_valid_image_magic(&pending.bytes) {
+                                    if !send_ws_control_json(
+                                        &out_tx,
+                                        serde_json::json!({
+                                            "type": "image_error",
+                                            "upload_id": upload_id,
+                                            "error": "文件内容不是有效的图片格式",
+                                        }),
+                                    )
+                                    .await
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                (ext.to_string(), None)
                             }
-                            continue;
-                        }
+                            PendingWsUploadMode::File { filename } => (String::new(), Some(filename)),
+                        };
                         if image_commit_in_flight
                             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                             .is_err()
@@ -2295,7 +2361,7 @@ async fn run_terminal_ws_core(
                                 serde_json::json!({
                                     "type": "image_error",
                                     "upload_id": upload_id,
-                                    "error": "上一张图片仍在上传处理中，请稍候",
+                                    "error": "上一个文件仍在上传处理中，请稍候",
                                 }),
                             )
                             .await
@@ -2312,13 +2378,14 @@ async fn run_terminal_ws_core(
                             AtomicFlagResetGuard(Arc::clone(&image_commit_in_flight));
                         tokio::spawn(async move {
                             let _guard = in_flight_guard;
-                            let deadline = Instant::now() + WS_IMAGE_UPLOAD_TIMEOUT;
+                            let deadline = Instant::now() + WS_UPLOAD_TIMEOUT;
                             let reply = bridge
                                 .call_with_deadline(
                                     api::ApiOperation::UploadImage {
                                         tab_id: tab_id_clone,
                                         pane_id: Some(pane_id_clone),
-                                        extension: pending.ext.to_string(),
+                                        extension,
+                                        filename,
                                         bytes: pending.bytes,
                                     },
                                     deadline,

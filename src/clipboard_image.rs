@@ -34,6 +34,8 @@ pub enum ClipboardImageSource {
     LocalFile { path: PathBuf, extension: String },
     /// 已编码的图片字节流（如远程 Web 端经 WebSocket 分片上传的 PNG/JPEG/WebP 等）。
     EncodedBytes { bytes: Vec<u8>, extension: String },
+    /// 任意普通文件字节流（如远程 Web 端上传的 `.txt` / `.log` / `.json` 等）。
+    RawFile { bytes: Vec<u8>, filename: String },
 }
 
 impl std::fmt::Debug for ClipboardImageSource {
@@ -56,6 +58,11 @@ impl std::fmt::Debug for ClipboardImageSource {
             Self::EncodedBytes { bytes, extension } => formatter
                 .debug_struct("EncodedBytes")
                 .field("extension", extension)
+                .field("bytes_len", &bytes.len())
+                .finish(),
+            Self::RawFile { bytes, filename } => formatter
+                .debug_struct("RawFile")
+                .field("filename", filename)
                 .field("bytes_len", &bytes.len())
                 .finish(),
         }
@@ -378,6 +385,22 @@ pub fn prepare_clipboard_image(
                 filename: build_paste_filename(safe_ext),
             })
         }
+        ClipboardImageSource::RawFile { bytes, filename } => {
+            if bytes.is_empty() {
+                return Err("上传的文件内容为空".to_string());
+            }
+            if bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+                return Err(format!(
+                    "上传的文件过大（{:.1} MiB，超过 {} MiB 上限）",
+                    bytes.len() as f64 / (1024.0 * 1024.0),
+                    MAX_CLIPBOARD_IMAGE_BYTES / (1024 * 1024)
+                ));
+            }
+            Ok(PreparedClipboardImage {
+                bytes,
+                filename: build_uploaded_filename(&filename),
+            })
+        }
     }
 }
 
@@ -385,6 +408,64 @@ fn build_paste_filename(ext: &str) -> String {
     let stamp = Local::now().format("%Y%m%d-%H%M%S");
     let token = Uuid::new_v4().simple().to_string();
     format!("{PASTE_FILE_PREFIX}{stamp}-{}.{ext}", &token[..6])
+}
+
+/// 将用户上传的原始文件名净化为仅含安全 ASCII 的纯文件名（保留常见单/双后缀如 `.log`、`.tar.gz`），
+/// 避免路径穿越、空格及 Shell 元字符，并带上 `paste-YYYYMMDD-HHMMSS-` 前缀纳入自动清理。
+fn sanitize_upload_basename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
+
+    let mut rest = base;
+    let mut exts: Vec<String> = Vec::new();
+    for _ in 0..2 {
+        let Some((left, right)) = rest.rsplit_once('.') else {
+            break;
+        };
+        if right.is_empty() || right.len() > 10 || !right.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            break;
+        }
+        exts.push(right.to_ascii_lowercase());
+        rest = left;
+        if rest.is_empty() {
+            break;
+        }
+    }
+    exts.reverse();
+
+    let mut stem = String::new();
+    let mut prev_underscore = false;
+    for ch in rest.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+            stem.push(ch);
+            prev_underscore = ch == '_';
+        } else if !prev_underscore && !stem.is_empty() {
+            stem.push('_');
+            prev_underscore = true;
+        }
+        if stem.len() >= 40 {
+            break;
+        }
+    }
+    let clean_stem = stem.trim_matches(|c| c == '_' || c == '-');
+    let final_stem = if clean_stem.is_empty() {
+        "file"
+    } else {
+        clean_stem
+    };
+
+    if exts.is_empty() {
+        final_stem.to_string()
+    } else {
+        format!("{final_stem}.{}", exts.join("."))
+    }
+}
+
+fn build_uploaded_filename(raw_name: &str) -> String {
+    let stamp = Local::now().format("%Y%m%d-%H%M%S");
+    let token = Uuid::new_v4().simple().to_string();
+    let clean = sanitize_upload_basename(raw_name);
+    format!("{PASTE_FILE_PREFIX}{stamp}-{}-{clean}", &token[..6])
 }
 
 /// 将剪贴板截图原子保存到本机私有临时目录，返回绝对路径。

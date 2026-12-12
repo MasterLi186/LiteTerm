@@ -57,10 +57,10 @@ const VISIBILITY_WAKE_TIMEOUT_MS = 4000;
 const IMAGE_CHUNK_RAW_BYTES = 24 * 1024;
 const IMAGE_WINDOW_SIZE = 4;
 const IMAGE_DIRECT_PASS_MAX_BYTES = 1536 * 1024;
-const IMAGE_MAX_UPLOAD_BYTES = Math.floor(9.5 * 1024 * 1024);
+const IMAGE_MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
 const IMAGE_MAX_DIMENSION = 2048;
 const IMAGE_ACK_TIMEOUT_MS = 25000;
-const IMAGE_COMMIT_TIMEOUT_MS = 35000;
+const IMAGE_COMMIT_TIMEOUT_MS = 50000;
 
 let term = null;
 let generation = 0;
@@ -91,6 +91,7 @@ let flushTimer = null;
 let tabsTimer = null;
 let activeSocket = null;
 let activeImageUpload = null;
+let uploadBatchRunning = false;
 let reconnectTimer = null;
 let remoteSizeSynced = false;
 let manualSizeOverride = false;
@@ -590,10 +591,10 @@ function ensureTerminal() {
       resetFieldBuffer();
       return;
     }
-    const imageFile = extractClipboardImageFile(event.clipboardData);
-    if (imageFile) {
+    const pastedFiles = extractClipboardFiles(event.clipboardData);
+    if (pastedFiles.length > 0) {
       event.preventDefault();
-      uploadImageFile(imageFile);
+      uploadFiles(pastedFiles);
       return;
     }
     const text = event.clipboardData && event.clipboardData.getData("text");
@@ -1708,6 +1709,10 @@ function connectWebSocket(gen, attempt) {
           startPollingFallback(gen);
           return;
         }
+        if (error.status === 404 && String(error.message || "").includes("没有终端面板")) {
+          setStatus("该标签页仅支持桌面端查看，请切换到其他终端标签");
+          return;
+        }
         if (error.status === 404) {
           // 新建 SSH/本地标签尚未建立完输出流，属于正常启动等待。
           waitingForReady = true;
@@ -1919,8 +1924,14 @@ async function selectOpened(tabId) {
   await selectPane(tab.id, pane ? pane.id : null);
 }
 
+function isRemoteTerminalTab(tab) {
+  const kind = String((tab && tab.type) || "local").toLowerCase();
+  return kind === "local" || kind === "ssh" || kind === "serial";
+}
+
 async function refreshTabs() {
-  const tabs = await api("/api/v1/tabs");
+  const rawTabs = await api("/api/v1/tabs");
+  const tabs = Array.isArray(rawTabs) ? rawTabs.filter(isRemoteTerminalTab) : [];
   renderTabs(tabs);
   const stillExists = currentTab && tabs.some((item) => item.id === currentTab);
   if (currentTab && !stillExists) {
@@ -2592,10 +2603,10 @@ if (promptInput) {
     }
   });
   promptInput.addEventListener("paste", (event) => {
-    const imageFile = extractClipboardImageFile(event.clipboardData);
-    if (!imageFile) return;
+    const pastedFiles = extractClipboardFiles(event.clipboardData);
+    if (pastedFiles.length === 0) return;
     event.preventDefault();
-    uploadImageFile(imageFile);
+    uploadFiles(pastedFiles);
   });
 }
 
@@ -2631,33 +2642,56 @@ function isLikelyImageFile(file) {
   return inferImageExtension(file) !== null;
 }
 
-function extractClipboardImageFile(clipboardData) {
-  if (!clipboardData) return null;
+function extractClipboardFiles(clipboardData) {
+  if (!clipboardData) return [];
+  const files = [];
   if (clipboardData.items && clipboardData.items.length > 0) {
     for (let i = 0; i < clipboardData.items.length; i += 1) {
       const item = clipboardData.items[i];
-      if (item && item.kind === "file" && String(item.type || "").toLowerCase().startsWith("image/")) {
+      if (item && item.kind === "file") {
         const file = item.getAsFile();
-        if (file) return file;
+        if (file) files.push(file);
       }
     }
   }
-  if (clipboardData.files && clipboardData.files.length > 0) {
+  if (files.length === 0 && clipboardData.files && clipboardData.files.length > 0) {
     for (let i = 0; i < clipboardData.files.length; i += 1) {
       const file = clipboardData.files[i];
-      if (isLikelyImageFile(file)) return file;
+      if (file) files.push(file);
     }
   }
-  return null;
+  return files;
 }
 
-function extractDroppedImageFile(dataTransfer) {
-  if (!dataTransfer || !dataTransfer.files || dataTransfer.files.length === 0) return null;
-  for (let i = 0; i < dataTransfer.files.length; i += 1) {
-    const file = dataTransfer.files[i];
-    if (isLikelyImageFile(file)) return file;
+function extractDroppedFiles(dataTransfer) {
+  if (!dataTransfer) return { files: [], skippedDirectory: false };
+  const files = [];
+  let skippedDirectory = false;
+  if (dataTransfer.items && dataTransfer.items.length > 0) {
+    for (let i = 0; i < dataTransfer.items.length; i += 1) {
+      const item = dataTransfer.items[i];
+      if (!item || item.kind !== "file") continue;
+      if (typeof item.webkitGetAsEntry === "function") {
+        const entry = item.webkitGetAsEntry();
+        if (entry && entry.isDirectory) {
+          skippedDirectory = true;
+          continue;
+        }
+      }
+      const file = item.getAsFile();
+      if (file) files.push(file);
+    }
+    if (files.length > 0 || skippedDirectory) {
+      return { files, skippedDirectory };
+    }
   }
-  return null;
+  if (dataTransfer.files && dataTransfer.files.length > 0) {
+    for (let i = 0; i < dataTransfer.files.length; i += 1) {
+      const file = dataTransfer.files[i];
+      if (file) files.push(file);
+    }
+  }
+  return { files, skippedDirectory };
 }
 
 function bytesToBase64(bytes) {
@@ -2790,7 +2824,7 @@ async function prepareBrowserImageForUpload(file) {
         const bytes = new Uint8Array(await smaller.arrayBuffer());
         return { bytes, ext: bestExt };
       }
-      throw new Error("图片体积过大（压缩后仍超过 9.5 MB）");
+      throw new Error("图片体积过大（压缩后仍超过 20 MB）");
     }
   } catch (error) {
     if (originalExt && file.size > 0 && file.size <= IMAGE_MAX_UPLOAD_BYTES) {
@@ -2834,39 +2868,55 @@ async function waitForOpenSocket(maxWaitMs = 4000) {
   return activeSocket && activeSocket.readyState === WebSocket.OPEN ? activeSocket : null;
 }
 
-async function uploadImageFile(file) {
-  if (!file) return;
-  if (!currentTab) {
-    setStatus("请先选择一个终端标签页");
-    return;
+async function prepareBrowserFileForUpload(file) {
+  if (isLikelyImageFile(file)) {
+    const prepared = await prepareBrowserImageForUpload(file);
+    return {
+      kind: "image",
+      ext: prepared.ext,
+      filename: file.name || `image.${prepared.ext}`,
+      bytes: prepared.bytes,
+    };
   }
-  if (activeImageUpload) {
-    setStatus("正在上传上一张图片，请稍候…");
-    return;
+  if (file.size <= 0) {
+    throw new Error("文件内容为空");
   }
-  if (promptImage) promptImage.disabled = true;
+  if (file.size > IMAGE_MAX_UPLOAD_BYTES) {
+    throw new Error(`文件体积过大（最大 ${Math.round(IMAGE_MAX_UPLOAD_BYTES / (1024 * 1024))} MB）`);
+  }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  return {
+    kind: "file",
+    ext: "",
+    filename: file.name || "file",
+    bytes,
+  };
+}
+
+async function uploadSingleFile(file, labelPrefix, prependSpace = false) {
   let sock = null;
   let uploadId = null;
   let begun = false;
   let committed = false;
   try {
-    setStatus("正在处理图片…");
-    const prepared = await prepareBrowserImageForUpload(file);
+    const displayName = (file && file.name) || "文件";
+    setStatus(`${labelPrefix}正在处理 ${displayName}…`);
+    const prepared = await prepareBrowserFileForUpload(file);
     if (!prepared.bytes || prepared.bytes.length === 0) {
-      throw new Error("图片内容为空");
+      throw new Error("文件内容为空");
     }
     if (prepared.bytes.length > IMAGE_MAX_UPLOAD_BYTES) {
-      throw new Error("图片体积过大（最大 9.5 MB）");
+      throw new Error(`文件体积过大（最大 ${Math.round(IMAGE_MAX_UPLOAD_BYTES / (1024 * 1024))} MB）`);
     }
 
     sock = await waitForOpenSocket(4000);
     if (!sock || sock.readyState !== WebSocket.OPEN) {
-      throw new Error("当前未建立实时通道，请等待重连后再传图");
+      throw new Error("当前未建立实时通道，请等待重连后再上传");
     }
 
     const totalBytes = prepared.bytes.length;
     const totalChunks = Math.ceil(totalBytes / IMAGE_CHUNK_RAW_BYTES);
-    uploadId = `img-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    uploadId = `up-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
     let ackedIndex = -1;
     let terminalError = null;
@@ -2911,28 +2961,34 @@ async function uploadImageFile(file) {
         notifyWaiter();
       },
       onError(message) {
-        terminalError = new Error(message || "图片上传失败");
+        terminalError = new Error(message || "文件上传失败");
         notifyWaiter();
       },
       abort(reason) {
-        terminalError = new Error(reason || "图片上传已取消");
+        terminalError = new Error(reason || "文件上传已取消");
         notifyWaiter();
       },
     };
 
-    sock.send(JSON.stringify({
+    const beginPayload = {
       type: "image_begin",
       upload_id: uploadId,
-      ext: prepared.ext,
+      kind: prepared.kind,
       total_bytes: totalBytes,
       total_chunks: totalChunks,
-    }));
+    };
+    if (prepared.kind === "file") {
+      beginPayload.filename = prepared.filename;
+    } else {
+      beginPayload.ext = prepared.ext;
+    }
+    sock.send(JSON.stringify(beginPayload));
     begun = true;
 
     while (ackedIndex < 0) {
       if (terminalError) throw terminalError;
       if (sock.readyState !== WebSocket.OPEN) throw new Error("实时连接已断开");
-      await waitSignal(IMAGE_ACK_TIMEOUT_MS, "等待终端响应传图请求超时");
+      await waitSignal(IMAGE_ACK_TIMEOUT_MS, "等待终端响应上传请求超时");
     }
 
     let nextToSend = 0;
@@ -2954,14 +3010,18 @@ async function uploadImageFile(file) {
       }
 
       const pct = Math.min(99, Math.max(1, Math.round((ackedIndex / totalChunks) * 100)));
-      setStatus(`正在上传图片 ${pct}%…`);
+      setStatus(`${labelPrefix}正在上传 ${displayName} ${pct}%…`);
       if (ackedIndex < totalChunks) {
-        await waitSignal(IMAGE_ACK_TIMEOUT_MS, "上传图片分片超时");
+        await waitSignal(IMAGE_ACK_TIMEOUT_MS, "上传文件分片超时");
       }
     }
 
-    setStatus("正在保存并传入终端…");
+    setStatus(`${labelPrefix}正在保存并传入终端…`);
     committed = true;
+    if (prependSpace && sock.readyState === WebSocket.OPEN) {
+      // 多文件连续粘贴时在真正提交前补一个空格，既避免路径粘连又保证前序失败时不留多余空格。
+      sock.send(JSON.stringify({ type: "write", data: " " }));
+    }
     sock.send(JSON.stringify({
       type: "image_commit",
       upload_id: uploadId,
@@ -2973,23 +3033,58 @@ async function uploadImageFile(file) {
       await waitSignal(IMAGE_COMMIT_TIMEOUT_MS, "等待终端保存或上传到远端超时");
     }
 
-    const baseName = uploadedPath.split("/").pop() || uploadedPath;
-    setStatus(baseName ? `图片已传入终端：${baseName}` : "图片已传入终端");
-    if (!readerMode) {
-      revealCursor();
-      if (!drawerQuery.matches && term) term.focus();
-    }
+    return { sock, path: uploadedPath };
   } catch (error) {
     if (begun && !committed && uploadId && sock && sock.readyState === WebSocket.OPEN) {
       try {
         sock.send(JSON.stringify({ type: "image_cancel", upload_id: uploadId }));
       } catch (_ignore) {}
     }
-    setStatus(`传图失败：${error && error.message ? error.message : "未知错误"}`);
+    throw error;
   } finally {
     if (activeImageUpload && activeImageUpload.uploadId === uploadId) {
       activeImageUpload = null;
     }
+  }
+}
+
+async function uploadFiles(rawFiles) {
+  const list = Array.from(rawFiles || []).filter(Boolean);
+  if (list.length === 0) return;
+  if (!currentTab) {
+    setStatus("请先选择一个终端标签页");
+    return;
+  }
+  if (uploadBatchRunning || activeImageUpload) {
+    setStatus("正在上传上一个文件，请稍候…");
+    return;
+  }
+  uploadBatchRunning = true;
+  if (promptImage) promptImage.disabled = true;
+  let uploadedCount = 0;
+  let lastPath = "";
+  try {
+    for (let i = 0; i < list.length; i += 1) {
+      const prefix = list.length > 1 ? `[${i + 1}/${list.length}] ` : "";
+      const result = await uploadSingleFile(list[i], prefix, i > 0);
+      uploadedCount += 1;
+      lastPath = result.path || "";
+    }
+    if (uploadedCount === 1) {
+      const baseName = lastPath.split("/").pop() || lastPath;
+      setStatus(baseName ? `文件已传入终端：${baseName}` : "文件已传入终端");
+    } else {
+      setStatus(`已传入 ${uploadedCount} 个文件到终端`);
+    }
+    if (!readerMode) {
+      revealCursor();
+      if (!drawerQuery.matches && term) term.focus();
+    }
+  } catch (error) {
+    const msg = error && error.message ? error.message : "未知错误";
+    setStatus(uploadedCount > 0 ? `已传入 ${uploadedCount} 个，后续上传失败：${msg}` : `上传失败：${msg}`);
+  } finally {
+    uploadBatchRunning = false;
     if (promptImage) promptImage.disabled = false;
   }
 }
@@ -3004,10 +3099,10 @@ if (promptImage && imageFileInput) {
     imageFileInput.click();
   });
   imageFileInput.addEventListener("change", () => {
-    const file = imageFileInput.files && imageFileInput.files[0];
+    const files = imageFileInput.files ? Array.from(imageFileInput.files) : [];
     imageFileInput.value = "";
-    if (file) {
-      uploadImageFile(file);
+    if (files.length > 0) {
+      uploadFiles(files);
     }
   });
 }
@@ -3043,12 +3138,12 @@ if (mainArea) {
     event.preventDefault();
     imageDragDepth = 0;
     document.body.classList.remove("image-drag-over");
-    const imageFile = extractDroppedImageFile(event.dataTransfer);
-    if (!imageFile) {
-      setStatus("拖入的不是支持的图片文件");
+    const { files: droppedFiles, skippedDirectory } = extractDroppedFiles(event.dataTransfer);
+    if (droppedFiles.length === 0) {
+      setStatus(skippedDirectory ? "暂不支持直接拖入文件夹，请拖入具体文件" : "未检测到可上传的文件");
       return;
     }
-    uploadImageFile(imageFile);
+    uploadFiles(droppedFiles);
   });
 }
 
