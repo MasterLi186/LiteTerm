@@ -663,7 +663,32 @@ impl Renderer {
         let cursor = content.cursor;
         let display_offset = term.grid().display_offset() as i32;
 
+        use alacritty_terminal::grid::Dimensions;
         use alacritty_terminal::term::cell::Flags as CellFlags;
+        use alacritty_terminal::vte::ansi::CursorShape;
+
+        let screen_lines = term.grid().screen_lines() as i32;
+        let cursor_viewport_line = cursor.point.line.0 + display_offset;
+        let show_cursor = cursor_visible
+            && cursor.shape != CursorShape::Hidden
+            && cursor_viewport_line >= 0
+            && cursor_viewport_line < screen_lines;
+        let is_block_cursor = show_cursor && cursor.shape == CursorShape::Block;
+        let mut block_cursor_drawn = false;
+        let mut cursor_cell_w = cw;
+
+        let contrasting_cursor_fg = |cursor_bg: [f32; 4]| -> [f32; 4] {
+            let lum = |c: [f32; 4]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+            let cursor_lum = lum(cursor_bg);
+            let bg_lum = lum(bg_default_f);
+            if (cursor_lum - bg_lum).abs() >= 0.35 {
+                bg_default_f
+            } else if cursor_lum > 0.5 {
+                [0.05, 0.05, 0.05, 1.0]
+            } else {
+                [0.98, 0.98, 0.98, 1.0]
+            }
+        };
 
         for indexed in content.display_iter {
             let cell = &indexed.cell;
@@ -677,6 +702,11 @@ impl Renderer {
             let py = visual_row * ch;
 
             let flags = cell.flags;
+            let at_cursor =
+                show_cursor && abs_line == cursor.point.line.0 && col_idx == cursor.point.column.0;
+            if at_cursor && flags.contains(CellFlags::WIDE_CHAR) {
+                cursor_cell_w = cw * 2.0;
+            }
 
             // Hidden cells and wide-char spacers are not drawn; primary wide glyph
             // already covers both grid columns via cell_w = cw * 2.
@@ -724,6 +754,13 @@ impl Renderer {
                 CellBackgroundSource::Cell => {}
             }
 
+            let is_block_cursor_cell = is_block_cursor && at_cursor;
+            if is_block_cursor_cell {
+                bg = self.palette.cursor;
+                fg = contrasting_cursor_fg(bg);
+                block_cursor_drawn = true;
+            }
+
             let mut gpu_flags: u32 = 0;
             if flags.intersects(CellFlags::ALL_UNDERLINES) {
                 gpu_flags |= GPU_FLAG_UNDERLINE;
@@ -737,10 +774,15 @@ impl Renderer {
 
             let ch_char = cell.c;
             if ch_char == ' ' || ch_char == '\0' {
-                if bg != bg_default_f || gpu_flags != 0 {
+                if is_block_cursor_cell || bg != bg_default_f || gpu_flags != 0 {
+                    let blank_w = if flags.contains(CellFlags::WIDE_CHAR) {
+                        cw * 2.0
+                    } else {
+                        cw
+                    };
                     instances.push(CellInstance {
                         pos: [px, py],
-                        size: [cw, ch],
+                        size: [blank_w, ch],
                         uv_pos: [0.0, 0.0],
                         uv_size: [0.0, 0.0],
                         glyph_offset: [0.0, 0.0],
@@ -876,22 +918,50 @@ impl Renderer {
         // 溢出的字形最后画，避免被后绘制的单元格背景/文字覆盖。
         instances.extend(overlay_glyphs);
 
-        // Cursor
-        if cursor_visible {
+        // Cursor：遵循终端实际 cursor.shape（Block / Beam / Underline / HollowBlock），
+        // Block 光标已在单元格阶段反色绘制字形，这里仅补齐未命中的兜底块及其余形状。
+        if show_cursor {
             let cx = offset_x + cursor.point.column.0 as f32 * cw;
-            let cy = (cursor.point.line.0 + display_offset + 1) as f32 * ch;
-            instances.push(CellInstance {
-                pos: [cx, cy],
-                size: [2.0, ch],
-                uv_pos: [0.0, 0.0],
-                uv_size: [0.0, 0.0],
-                glyph_offset: [0.0, 0.0],
-                glyph_size: [0.0, 0.0],
-                fg: self.palette.cursor,
-                bg: self.palette.cursor,
-                flags: 0,
-                _pad: [0; 3],
-            });
+            let cy = (cursor_viewport_line + 1) as f32 * ch;
+            let mut push_cursor_rect = |pos: [f32; 2], size: [f32; 2]| {
+                if size[0] <= 0.0 || size[1] <= 0.0 {
+                    return;
+                }
+                instances.push(CellInstance {
+                    pos,
+                    size,
+                    uv_pos: [0.0, 0.0],
+                    uv_size: [0.0, 0.0],
+                    glyph_offset: [0.0, 0.0],
+                    glyph_size: [0.0, 0.0],
+                    fg: self.palette.cursor,
+                    bg: self.palette.cursor,
+                    flags: 0,
+                    _pad: [0; 3],
+                });
+            };
+            match cursor.shape {
+                CursorShape::Block => {
+                    if !block_cursor_drawn {
+                        push_cursor_rect([cx, cy], [cursor_cell_w, ch]);
+                    }
+                }
+                CursorShape::Beam => {
+                    push_cursor_rect([cx, cy], [2.0f32.min(cursor_cell_w), ch]);
+                }
+                CursorShape::Underline => {
+                    let h = 2.0f32.min(ch);
+                    push_cursor_rect([cx, cy + ch - h], [cursor_cell_w, h]);
+                }
+                CursorShape::HollowBlock => {
+                    let t = 1.5f32.min(ch * 0.5).min(cursor_cell_w * 0.5);
+                    push_cursor_rect([cx, cy], [cursor_cell_w, t]);
+                    push_cursor_rect([cx, cy + ch - t], [cursor_cell_w, t]);
+                    push_cursor_rect([cx, cy + t], [t, ch - 2.0 * t]);
+                    push_cursor_rect([cx + cursor_cell_w - t, cy + t], [t, ch - 2.0 * t]);
+                }
+                CursorShape::Hidden => {}
+            }
         }
 
         if instances.is_empty() && slot_index.is_none() {

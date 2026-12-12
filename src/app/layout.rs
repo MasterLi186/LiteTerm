@@ -71,7 +71,7 @@ impl App {
         let Some(renderer) = self.renderer.as_ref() else {
             return (80, 24);
         };
-        renderer.calculate_grid_size_for_rect(logical_to_physical_pane_rect(
+        renderer.calculate_grid_size_for_rect(logical_to_physical_pane_content_rect(
             rect,
             self.pixels_per_point(),
         ))
@@ -165,7 +165,7 @@ impl App {
     ) -> Option<(usize, usize)> {
         let renderer = self.renderer.as_ref()?;
         let rect = self.pane_rect(pane_id)?;
-        let rect = logical_to_physical_pane_rect(rect, self.pixels_per_point());
+        let rect = logical_to_physical_pane_content_rect(rect, self.pixels_per_point());
         let (cell_width, cell_height) = renderer.cell_size();
         let (cols, rows) = renderer.calculate_grid_size_for_rect(rect);
         if cols == 0 || rows == 0 {

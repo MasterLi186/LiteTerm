@@ -61,7 +61,8 @@ impl App {
             .map(|pane| pane.rect);
         if let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) {
             if let Some(rect) = active_pane_rect {
-                let rect = logical_to_physical_pane_rect(rect, self.egui_ctx.pixels_per_point());
+                let rect =
+                    logical_to_physical_pane_content_rect(rect, self.egui_ctx.pixels_per_point());
                 renderer.set_viewport(rect.x, rect.y, rect.width, rect.height, gpu);
             }
         }
@@ -1046,7 +1047,7 @@ impl App {
         if let Some(renderer) = &mut self.renderer {
             renderer.begin_pane_frame();
             for (_pane_id, rect, terminal, search_hl_owned, is_active) in pane_render_items {
-                let pane_rect = logical_to_physical_pane_rect(rect, frame_pixels_per_point);
+                let pane_rect = logical_to_physical_pane_content_rect(rect, frame_pixels_per_point);
                 let (cols, rows) = renderer.calculate_grid_size_for_rect(pane_rect);
                 let search_hl =
                     search_hl_owned

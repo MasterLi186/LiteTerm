@@ -876,6 +876,29 @@ pub(super) fn physical_to_egui_position(
     )
 }
 
+/// 终端面板内容区的逻辑内边距（px）：让第 0 列文字与光标远离分屏焦点边框（1.5px 内描边），
+/// 避免光标在首列被边框遮挡，同时防止底栏状态行紧贴下边框。
+pub(super) const PANE_CONTENT_PADDING_X: f32 = 6.0;
+pub(super) const PANE_CONTENT_PADDING_TOP: f32 = 2.0;
+pub(super) const PANE_CONTENT_PADDING_BOTTOM: f32 = 4.0;
+
+pub(super) fn inset_pane_content_rect(logical: egui::Rect) -> egui::Rect {
+    let pad_x = PANE_CONTENT_PADDING_X.min((logical.width() * 0.25).max(0.0));
+    let pad_top = PANE_CONTENT_PADDING_TOP.min((logical.height() * 0.25).max(0.0));
+    let pad_bottom = PANE_CONTENT_PADDING_BOTTOM.min((logical.height() * 0.25).max(0.0));
+    egui::Rect::from_min_max(
+        egui::pos2(logical.left() + pad_x, logical.top() + pad_top),
+        egui::pos2(logical.right() - pad_x, logical.bottom() - pad_bottom),
+    )
+}
+
+pub(super) fn logical_to_physical_pane_content_rect(
+    logical: egui::Rect,
+    pixels_per_point: f32,
+) -> PaneRenderRect {
+    logical_to_physical_pane_rect(inset_pane_content_rect(logical), pixels_per_point)
+}
+
 pub(super) fn logical_to_physical_pane_rect(
     logical: egui::Rect,
     pixels_per_point: f32,

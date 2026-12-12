@@ -210,7 +210,8 @@ impl App {
                 let Some(pane) = tab.pane(&viewport.pane_id) else {
                     continue;
                 };
-                let physical = logical_to_physical_pane_rect(viewport.rect, pixels_per_point);
+                let physical =
+                    logical_to_physical_pane_content_rect(viewport.rect, pixels_per_point);
                 let cols = (physical.width.max(0.0) / cell_width).floor() as u16;
                 let rows =
                     ((physical.height.max(0.0) / cell_height).floor() as u16).saturating_sub(1);
@@ -230,7 +231,7 @@ impl App {
         if let (Some(rect), Some(renderer), Some(gpu)) =
             (active_rect, &mut self.renderer, &self.gpu)
         {
-            let rect = logical_to_physical_pane_rect(rect, pixels_per_point);
+            let rect = logical_to_physical_pane_content_rect(rect, pixels_per_point);
             renderer.set_viewport(rect.x, rect.y, rect.width, rect.height, gpu);
         }
     }

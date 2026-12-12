@@ -113,7 +113,8 @@ impl App {
                         (self.renderer.as_ref(), self.pane_rect(pane_id))
                     {
                         let (_, cell_height) = renderer.cell_size();
-                        let rect = logical_to_physical_pane_rect(rect, self.pixels_per_point());
+                        let rect =
+                            logical_to_physical_pane_content_rect(rect, self.pixels_per_point());
                         let auto_scroll_lines = selection_auto_scroll_lines(
                             position.y as f32,
                             rect.y,
