@@ -282,6 +282,21 @@
     }
     #logout-all { color: var(--danger); }
     main { min-width: 0; min-height: 0; display: flex; background: #0c0e13; position: relative; }
+    body.image-drag-over main::after {
+      content: "松开即可上传图片并粘贴路径到终端";
+      position: absolute;
+      inset: 8px;
+      z-index: 25;
+      display: grid;
+      place-items: center;
+      border: 2px dashed var(--accent);
+      border-radius: 10px;
+      background: rgba(12, 14, 19, 0.82);
+      color: var(--accent);
+      font-size: 15px;
+      font-weight: 600;
+      pointer-events: none;
+    }
     #screen { flex: 1; min-width: 0; overflow: auto; padding: 6px; overscroll-behavior: contain; }
     #screen[hidden] { display: none; }
     #screen-stage {
@@ -389,10 +404,14 @@
       padding: 0 14px;
       flex: 0 0 auto;
     }
-    #prompt-paste {
+    #prompt-paste, #prompt-image {
       min-height: 38px;
       padding: 0 10px;
       flex: 0 0 auto;
+    }
+    #prompt-image:disabled {
+      opacity: 0.55;
+      cursor: wait;
     }
     #keys {
       user-select: none;
@@ -486,6 +505,8 @@
         padding: 4px 8px;
       }
       #prompt-input { font-size: 16px; }
+      #prompt-image, #prompt-paste { padding: 0 8px; }
+      #prompt-send { padding: 0 11px; }
       #workspace { display: block; height: 100%; width: 100%; max-width: 100%; overflow: hidden; }
       #drawer-backdrop {
         position: fixed;
@@ -646,6 +667,8 @@
       <div id="keys"></div>
       <div id="symbols" aria-label="常用符号快捷栏"></div>
       <div id="composer">
+        <input id="image-file-input" type="file" accept="image/*" hidden>
+        <button id="prompt-image" type="button" title="上传图片给终端 Agent（桌面端也支持 Ctrl+V 粘贴或拖入图片）">传图</button>
         <textarea id="prompt-input" rows="1" placeholder="输入指令或中文 Prompt…" enterkeyhint="send"></textarea>
         <button id="prompt-paste" type="button" title="仅填入终端，不按回车">填入</button>
         <button id="prompt-send" type="button">发送</button>
@@ -659,6 +682,6 @@
     </footer>
   </section>
   <script src="./xterm.js"></script>
-  <script src="./app.js?v=32"></script>
+  <script src="./app.js?v=33"></script>
 </body>
 </html>

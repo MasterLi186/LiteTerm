@@ -17,6 +17,9 @@ const toolsBar = document.querySelector("#tools");
 const promptInput = document.querySelector("#prompt-input");
 const promptSend = document.querySelector("#prompt-send");
 const promptPaste = document.querySelector("#prompt-paste");
+const promptImage = document.querySelector("#prompt-image");
+const imageFileInput = document.querySelector("#image-file-input");
+const mainArea = document.querySelector("main");
 const jumpBottom = document.querySelector("#jump-bottom");
 const keys = document.querySelector("#keys");
 const symbolsBar = document.querySelector("#symbols");
@@ -51,6 +54,13 @@ const MAX_WRITE_CHUNK_CHARS = 64 * 1024;
 const AUTO_RESYNC_COOLDOWN_MS = 800;
 const STAGE_WIDTH_SYNC_INTERVAL_MS = 250;
 const VISIBILITY_WAKE_TIMEOUT_MS = 4000;
+const IMAGE_CHUNK_RAW_BYTES = 24 * 1024;
+const IMAGE_WINDOW_SIZE = 4;
+const IMAGE_DIRECT_PASS_MAX_BYTES = 1536 * 1024;
+const IMAGE_MAX_UPLOAD_BYTES = Math.floor(9.5 * 1024 * 1024);
+const IMAGE_MAX_DIMENSION = 2048;
+const IMAGE_ACK_TIMEOUT_MS = 25000;
+const IMAGE_COMMIT_TIMEOUT_MS = 35000;
 
 let term = null;
 let generation = 0;
@@ -80,6 +90,7 @@ let pending = "";
 let flushTimer = null;
 let tabsTimer = null;
 let activeSocket = null;
+let activeImageUpload = null;
 let reconnectTimer = null;
 let remoteSizeSynced = false;
 let manualSizeOverride = false;
@@ -157,7 +168,17 @@ function resetTerminalQueue() {
   hiddenOutputSkipped = false;
 }
 
+function abortActiveImageUpload(reason) {
+  if (!activeImageUpload) return;
+  const current = activeImageUpload;
+  activeImageUpload = null;
+  if (typeof current.abort === "function") {
+    current.abort(reason || "上传已取消");
+  }
+}
+
 function closeActiveSocket() {
+  abortActiveImageUpload("终端连接已切换或关闭");
   resetTerminalQueue();
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
@@ -567,6 +588,12 @@ function ensureTerminal() {
     if (lastMiddleClickAt > 0 && performance.now() - lastMiddleClickAt < 180) {
       event.preventDefault();
       resetFieldBuffer();
+      return;
+    }
+    const imageFile = extractClipboardImageFile(event.clipboardData);
+    if (imageFile) {
+      event.preventDefault();
+      uploadImageFile(imageFile);
       return;
     }
     const text = event.clipboardData && event.clipboardData.getData("text");
@@ -1619,7 +1646,26 @@ function connectWebSocket(gen, attempt) {
       enqueueResize(gen, msg.cols, msg.rows);
       return;
     }
+    if (msg.type === "image_ack") {
+      if (activeImageUpload && activeImageUpload.sock === sock && activeImageUpload.uploadId === msg.upload_id) {
+        activeImageUpload.onAck(msg.next_index);
+      }
+      return;
+    }
+    if (msg.type === "image_uploaded") {
+      if (activeImageUpload && activeImageUpload.sock === sock && activeImageUpload.uploadId === msg.upload_id) {
+        activeImageUpload.onUploaded(msg.path || "");
+      }
+      return;
+    }
+    if (msg.type === "image_error") {
+      if (activeImageUpload && activeImageUpload.sock === sock && (!msg.upload_id || activeImageUpload.uploadId === msg.upload_id)) {
+        activeImageUpload.onError(msg.error || "图片上传失败");
+      }
+      return;
+    }
     if (msg.type === "closed") {
+      abortActiveImageUpload(msg.reason || "终端会话已结束");
       setStatus(msg.reason || "终端会话已结束");
       return;
     }
@@ -1631,6 +1677,9 @@ function connectWebSocket(gen, attempt) {
     // 关闭事件里统一处理重连或降级。
   };
   sock.onclose = async () => {
+    if (activeImageUpload && activeImageUpload.sock === sock) {
+      abortActiveImageUpload("实时连接已断开");
+    }
     if (activeSocket === sock) {
       clearWakeHealthTimer();
       activeSocket = null;
@@ -2542,6 +2591,12 @@ if (promptInput) {
       submitPrompt(true);
     }
   });
+  promptInput.addEventListener("paste", (event) => {
+    const imageFile = extractClipboardImageFile(event.clipboardData);
+    if (!imageFile) return;
+    event.preventDefault();
+    uploadImageFile(imageFile);
+  });
 }
 
 if (promptSend) {
@@ -2550,6 +2605,451 @@ if (promptSend) {
 
 if (promptPaste) {
   promptPaste.addEventListener("click", () => submitPrompt(false));
+}
+
+function inferImageExtension(file) {
+  const mime = String((file && file.type) || "").toLowerCase().split(";")[0].trim();
+  if (mime === "image/png") return "png";
+  if (mime === "image/jpeg" || mime === "image/jpg") return "jpg";
+  if (mime === "image/webp") return "webp";
+  if (mime === "image/gif") return "gif";
+  if (mime === "image/bmp" || mime === "image/x-ms-bmp") return "bmp";
+  const name = String((file && file.name) || "").toLowerCase();
+  const dot = name.lastIndexOf(".");
+  if (dot >= 0) {
+    const ext = name.slice(dot + 1);
+    if (ext === "png" || ext === "webp" || ext === "gif" || ext === "bmp") return ext;
+    if (ext === "jpg" || ext === "jpeg") return "jpg";
+  }
+  return null;
+}
+
+function isLikelyImageFile(file) {
+  if (!file) return false;
+  const mime = String(file.type || "").toLowerCase();
+  if (mime.startsWith("image/")) return true;
+  return inferImageExtension(file) !== null;
+}
+
+function extractClipboardImageFile(clipboardData) {
+  if (!clipboardData) return null;
+  if (clipboardData.items && clipboardData.items.length > 0) {
+    for (let i = 0; i < clipboardData.items.length; i += 1) {
+      const item = clipboardData.items[i];
+      if (item && item.kind === "file" && String(item.type || "").toLowerCase().startsWith("image/")) {
+        const file = item.getAsFile();
+        if (file) return file;
+      }
+    }
+  }
+  if (clipboardData.files && clipboardData.files.length > 0) {
+    for (let i = 0; i < clipboardData.files.length; i += 1) {
+      const file = clipboardData.files[i];
+      if (isLikelyImageFile(file)) return file;
+    }
+  }
+  return null;
+}
+
+function extractDroppedImageFile(dataTransfer) {
+  if (!dataTransfer || !dataTransfer.files || dataTransfer.files.length === 0) return null;
+  for (let i = 0; i < dataTransfer.files.length; i += 1) {
+    const file = dataTransfer.files[i];
+    if (isLikelyImageFile(file)) return file;
+  }
+  return null;
+}
+
+function bytesToBase64(bytes) {
+  const parts = [];
+  const step = 0x4000;
+  for (let i = 0; i < bytes.length; i += step) {
+    const sub = bytes.subarray(i, Math.min(i + step, bytes.length));
+    let chunk = "";
+    for (let j = 0; j < sub.length; j += 1) {
+      chunk += String.fromCharCode(sub[j]);
+    }
+    parts.push(chunk);
+  }
+  return btoa(parts.join(""));
+}
+
+function canvasToBlob(canvas, mime, quality) {
+  return new Promise((resolve) => {
+    try {
+      canvas.toBlob((blob) => resolve(blob || null), mime, quality);
+    } catch (_error) {
+      resolve(null);
+    }
+  });
+}
+
+async function decodeImageSource(file) {
+  if (typeof createImageBitmap === "function") {
+    try {
+      const bitmap = await createImageBitmap(file);
+      return {
+        width: bitmap.width,
+        height: bitmap.height,
+        draw: (ctx, w, h) => ctx.drawImage(bitmap, 0, 0, w, h),
+        close: () => {
+          if (typeof bitmap.close === "function") bitmap.close();
+        },
+      };
+    } catch (_error) {
+      // 某些移动端格式退回 Image + ObjectURL 解码。
+    }
+  }
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("无法解析该图片文件"));
+      el.src = url;
+    });
+    return {
+      width: img.naturalWidth || img.width,
+      height: img.naturalHeight || img.height,
+      draw: (ctx, w, h) => ctx.drawImage(img, 0, 0, w, h),
+      close: () => URL.revokeObjectURL(url),
+    };
+  } catch (error) {
+    URL.revokeObjectURL(url);
+    throw error;
+  }
+}
+
+async function prepareBrowserImageForUpload(file) {
+  const originalExt = inferImageExtension(file);
+  const directOk = originalExt && originalExt !== "bmp" && file.size > 0 && file.size <= IMAGE_DIRECT_PASS_MAX_BYTES;
+  if (directOk) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    return { bytes, ext: originalExt };
+  }
+
+  let decoded = null;
+  try {
+    decoded = await decodeImageSource(file);
+    const maxEdge = Math.max(decoded.width || 0, decoded.height || 0);
+    if (maxEdge <= 0) {
+      throw new Error("图片尺寸无效");
+    }
+    const scale = maxEdge > IMAGE_MAX_DIMENSION ? IMAGE_MAX_DIMENSION / maxEdge : 1;
+    const width = Math.max(1, Math.round(decoded.width * scale));
+    const height = Math.max(1, Math.round(decoded.height * scale));
+
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      throw new Error("浏览器不支持画布压缩");
+    }
+    decoded.draw(ctx, width, height);
+
+    let bestBlob = null;
+    let bestExt = null;
+    const webpBlob = await canvasToBlob(canvas, "image/webp", 0.88);
+    if (webpBlob && webpBlob.type === "image/webp" && webpBlob.size > 0) {
+      bestBlob = webpBlob;
+      bestExt = "webp";
+    } else {
+      // 旧版浏览器不支持 WebP 编码时铺白底转 JPEG，避免透明区域变黑。
+      ctx.save();
+      ctx.globalCompositeOperation = "destination-over";
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, width, height);
+      ctx.restore();
+      const jpgBlob = await canvasToBlob(canvas, "image/jpeg", 0.88);
+      if (jpgBlob && jpgBlob.size > 0) {
+        bestBlob = jpgBlob;
+        bestExt = "jpg";
+      } else {
+        const pngBlob = await canvasToBlob(canvas, "image/png");
+        if (pngBlob && pngBlob.size > 0) {
+          bestBlob = pngBlob;
+          bestExt = "png";
+        }
+      }
+    }
+
+    if (bestBlob && bestExt) {
+      if (originalExt && file.size <= IMAGE_MAX_UPLOAD_BYTES && file.size <= bestBlob.size && scale === 1) {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        return { bytes, ext: originalExt };
+      }
+      if (bestBlob.size <= IMAGE_MAX_UPLOAD_BYTES) {
+        const bytes = new Uint8Array(await bestBlob.arrayBuffer());
+        return { bytes, ext: bestExt };
+      }
+      // 超大图再降一档质量重试，尽量让手机原图能顺利发出。
+      const fallbackMime = bestExt === "webp" ? "image/webp" : "image/jpeg";
+      const smaller = await canvasToBlob(canvas, fallbackMime, 0.72);
+      if (smaller && smaller.size > 0 && smaller.size <= IMAGE_MAX_UPLOAD_BYTES) {
+        const bytes = new Uint8Array(await smaller.arrayBuffer());
+        return { bytes, ext: bestExt };
+      }
+      throw new Error("图片体积过大（压缩后仍超过 9.5 MB）");
+    }
+  } catch (error) {
+    if (originalExt && file.size > 0 && file.size <= IMAGE_MAX_UPLOAD_BYTES) {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      return { bytes, ext: originalExt };
+    }
+    throw error;
+  } finally {
+    if (decoded && typeof decoded.close === "function") {
+      decoded.close();
+    }
+  }
+
+  if (originalExt && file.size > 0 && file.size <= IMAGE_MAX_UPLOAD_BYTES) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    return { bytes, ext: originalExt };
+  }
+  throw new Error("无法处理该图片文件");
+}
+
+async function waitForOpenSocket(maxWaitMs = 4000) {
+  if (activeSocket && activeSocket.readyState === WebSocket.OPEN) {
+    return activeSocket;
+  }
+  if (!wsSupported || !currentTab) {
+    return null;
+  }
+  // 手机切去系统相册再返回时，WS 可能刚断开正在重连；稍微等它连上再开传。
+  if (!activeSocket && reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    connectWebSocket(generation, 0);
+  }
+  const deadline = performance.now() + maxWaitMs;
+  while (performance.now() < deadline) {
+    if (activeSocket && activeSocket.readyState === WebSocket.OPEN) {
+      return activeSocket;
+    }
+    await sleep(80);
+  }
+  return activeSocket && activeSocket.readyState === WebSocket.OPEN ? activeSocket : null;
+}
+
+async function uploadImageFile(file) {
+  if (!file) return;
+  if (!currentTab) {
+    setStatus("请先选择一个终端标签页");
+    return;
+  }
+  if (activeImageUpload) {
+    setStatus("正在上传上一张图片，请稍候…");
+    return;
+  }
+  if (promptImage) promptImage.disabled = true;
+  let sock = null;
+  let uploadId = null;
+  let begun = false;
+  let committed = false;
+  try {
+    setStatus("正在处理图片…");
+    const prepared = await prepareBrowserImageForUpload(file);
+    if (!prepared.bytes || prepared.bytes.length === 0) {
+      throw new Error("图片内容为空");
+    }
+    if (prepared.bytes.length > IMAGE_MAX_UPLOAD_BYTES) {
+      throw new Error("图片体积过大（最大 9.5 MB）");
+    }
+
+    sock = await waitForOpenSocket(4000);
+    if (!sock || sock.readyState !== WebSocket.OPEN) {
+      throw new Error("当前未建立实时通道，请等待重连后再传图");
+    }
+
+    const totalBytes = prepared.bytes.length;
+    const totalChunks = Math.ceil(totalBytes / IMAGE_CHUNK_RAW_BYTES);
+    uploadId = `img-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
+    let ackedIndex = -1;
+    let terminalError = null;
+    let uploadedPath = null;
+    let wakeWaiter = null;
+
+    const notifyWaiter = () => {
+      if (wakeWaiter) {
+        const fn = wakeWaiter;
+        wakeWaiter = null;
+        fn();
+      }
+    };
+
+    const waitSignal = (timeoutMs, timeoutMessage) => new Promise((resolve, reject) => {
+      let timer = setTimeout(() => {
+        timer = null;
+        if (wakeWaiter === onWake) wakeWaiter = null;
+        reject(new Error(timeoutMessage));
+      }, timeoutMs);
+      const onWake = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        resolve();
+      };
+      wakeWaiter = onWake;
+    });
+
+    activeImageUpload = {
+      uploadId,
+      sock,
+      onAck(nextIndex) {
+        if (typeof nextIndex === "number" && nextIndex > ackedIndex) {
+          ackedIndex = nextIndex;
+          notifyWaiter();
+        }
+      },
+      onUploaded(path) {
+        uploadedPath = path;
+        notifyWaiter();
+      },
+      onError(message) {
+        terminalError = new Error(message || "图片上传失败");
+        notifyWaiter();
+      },
+      abort(reason) {
+        terminalError = new Error(reason || "图片上传已取消");
+        notifyWaiter();
+      },
+    };
+
+    sock.send(JSON.stringify({
+      type: "image_begin",
+      upload_id: uploadId,
+      ext: prepared.ext,
+      total_bytes: totalBytes,
+      total_chunks: totalChunks,
+    }));
+    begun = true;
+
+    while (ackedIndex < 0) {
+      if (terminalError) throw terminalError;
+      if (sock.readyState !== WebSocket.OPEN) throw new Error("实时连接已断开");
+      await waitSignal(IMAGE_ACK_TIMEOUT_MS, "等待终端响应传图请求超时");
+    }
+
+    let nextToSend = 0;
+    while (ackedIndex < totalChunks) {
+      if (terminalError) throw terminalError;
+      if (sock.readyState !== WebSocket.OPEN) throw new Error("实时连接已断开");
+
+      while (nextToSend < totalChunks && nextToSend - ackedIndex < IMAGE_WINDOW_SIZE) {
+        const start = nextToSend * IMAGE_CHUNK_RAW_BYTES;
+        const end = Math.min(start + IMAGE_CHUNK_RAW_BYTES, totalBytes);
+        const slice = prepared.bytes.subarray(start, end);
+        sock.send(JSON.stringify({
+          type: "image_chunk",
+          upload_id: uploadId,
+          index: nextToSend,
+          data_b64: bytesToBase64(slice),
+        }));
+        nextToSend += 1;
+      }
+
+      const pct = Math.min(99, Math.max(1, Math.round((ackedIndex / totalChunks) * 100)));
+      setStatus(`正在上传图片 ${pct}%…`);
+      if (ackedIndex < totalChunks) {
+        await waitSignal(IMAGE_ACK_TIMEOUT_MS, "上传图片分片超时");
+      }
+    }
+
+    setStatus("正在保存并传入终端…");
+    committed = true;
+    sock.send(JSON.stringify({
+      type: "image_commit",
+      upload_id: uploadId,
+    }));
+
+    while (uploadedPath === null) {
+      if (terminalError) throw terminalError;
+      if (sock.readyState !== WebSocket.OPEN) throw new Error("实时连接已断开");
+      await waitSignal(IMAGE_COMMIT_TIMEOUT_MS, "等待终端保存或上传到远端超时");
+    }
+
+    const baseName = uploadedPath.split("/").pop() || uploadedPath;
+    setStatus(baseName ? `图片已传入终端：${baseName}` : "图片已传入终端");
+    if (!readerMode) {
+      revealCursor();
+      if (!drawerQuery.matches && term) term.focus();
+    }
+  } catch (error) {
+    if (begun && !committed && uploadId && sock && sock.readyState === WebSocket.OPEN) {
+      try {
+        sock.send(JSON.stringify({ type: "image_cancel", upload_id: uploadId }));
+      } catch (_ignore) {}
+    }
+    setStatus(`传图失败：${error && error.message ? error.message : "未知错误"}`);
+  } finally {
+    if (activeImageUpload && activeImageUpload.uploadId === uploadId) {
+      activeImageUpload = null;
+    }
+    if (promptImage) promptImage.disabled = false;
+  }
+}
+
+if (promptImage && imageFileInput) {
+  promptImage.addEventListener("click", () => {
+    if (!currentTab) {
+      setStatus("请先选择一个终端标签页");
+      return;
+    }
+    imageFileInput.value = "";
+    imageFileInput.click();
+  });
+  imageFileInput.addEventListener("change", () => {
+    const file = imageFileInput.files && imageFileInput.files[0];
+    imageFileInput.value = "";
+    if (file) {
+      uploadImageFile(file);
+    }
+  });
+}
+
+if (mainArea) {
+  let imageDragDepth = 0;
+  const hasDraggedFiles = (event) => Boolean(
+    event.dataTransfer
+    && event.dataTransfer.types
+    && Array.from(event.dataTransfer.types).includes("Files"),
+  );
+  mainArea.addEventListener("dragenter", (event) => {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    imageDragDepth += 1;
+    document.body.classList.add("image-drag-over");
+  });
+  mainArea.addEventListener("dragover", (event) => {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+    document.body.classList.add("image-drag-over");
+  });
+  mainArea.addEventListener("dragleave", (event) => {
+    if (!hasDraggedFiles(event)) return;
+    imageDragDepth = Math.max(0, imageDragDepth - 1);
+    if (imageDragDepth === 0) {
+      document.body.classList.remove("image-drag-over");
+    }
+  });
+  mainArea.addEventListener("drop", (event) => {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    imageDragDepth = 0;
+    document.body.classList.remove("image-drag-over");
+    const imageFile = extractDroppedImageFile(event.dataTransfer);
+    if (!imageFile) {
+      setStatus("拖入的不是支持的图片文件");
+      return;
+    }
+    uploadImageFile(imageFile);
+  });
 }
 
 document.querySelector("#resync").addEventListener("click", () => {

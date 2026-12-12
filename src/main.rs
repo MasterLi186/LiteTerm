@@ -137,6 +137,7 @@ enum UserEvent {
         tab_id: String,
         pane_id: String,
         session: CompletionSessionKey,
+        reply_id: Option<u64>,
         result: Result<String, String>,
     },
     Zmodem {
@@ -288,12 +289,14 @@ impl std::fmt::Debug for UserEvent {
                 tab_id,
                 pane_id,
                 session,
+                reply_id,
                 result,
             } => f
                 .debug_struct("ClipboardImageSaved")
                 .field("tab_id", tab_id)
                 .field("pane_id", pane_id)
                 .field("session", session)
+                .field("reply_id", reply_id)
                 .field("result", &if result.is_ok() { "Ok" } else { "Err" })
                 .finish(),
             UserEvent::SessionExited {

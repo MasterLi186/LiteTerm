@@ -612,6 +612,7 @@ impl App {
                                 worker.send(sftp::SftpCommand::UploadClipboardImage {
                                     session,
                                     remote_dir,
+                                    reply_id: None,
                                     source,
                                 })
                             {
@@ -638,6 +639,7 @@ impl App {
                         tab_id,
                         pane_id,
                         session,
+                        reply_id: None,
                         result,
                     });
                 });
@@ -659,9 +661,9 @@ impl App {
         pane_id: &str,
         session: &CompletionSessionKey,
         input: &str,
-    ) {
+    ) -> bool {
         let Some(tab_index) = self.tab_manager.find_by_id(tab_id) else {
-            return;
+            return false;
         };
         let is_active_target = tab_index == self.tab_manager.active_idx
             && self
@@ -669,29 +671,35 @@ impl App {
                 .tabs
                 .get(tab_index)
                 .is_some_and(|tab| tab.active_pane_id() == pane_id);
-        if is_active_target {
-            self.invalidate_completion_popup_snapshot();
-        }
         let Some(tab) = self.tab_manager.tabs.get_mut(tab_index) else {
-            return;
+            return false;
         };
         if !tab.tab_type.is_terminal() || matches!(tab.tab_type, TabType::Recording { .. }) {
-            return;
+            return false;
         }
         let Some(pane) = tab.pane_mut(pane_id) else {
-            return;
+            return false;
         };
-        if pane.completion.session() != session {
-            return;
+        if !matches!(pane.status, tab_manager::PaneStatus::Connected)
+            || pane.completion.session() != session
+        {
+            return false;
         }
         let terminal = pane.terminal.clone();
         let mut terminal = terminal
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if terminal.zmodem_active() {
+            return false;
+        }
+        if is_active_target {
+            self.completion_popup_snapshot = None;
+            self.completion_popup_epoch = self.completion_popup_epoch.wrapping_add(1);
+        }
         if !terminal.completion_surface_safe() {
             pane.completion.pause_surface_tracking();
             terminal.write_paste(input);
-            return;
+            return true;
         }
         pane.completion.resume_surface_tracking();
         let mut popup_slot = if is_active_target {
@@ -706,6 +714,7 @@ impl App {
         }
         apply_completion_prompt_effect(&mut terminal, effect);
         terminal.write_paste(input);
+        true
     }
 
     pub(super) fn write_active_user_input(&mut self, input: &str) {

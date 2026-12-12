@@ -100,6 +100,7 @@ pub enum SftpCommand {
     UploadClipboardImage {
         session: CompletionSessionKey,
         remote_dir: String,
+        reply_id: Option<u64>,
         source: crate::clipboard_image::ClipboardImageSource,
     },
     Reconnect,
@@ -232,6 +233,7 @@ pub enum SftpEvent {
     ClipboardImageUploaded {
         tab_id: String,
         session: CompletionSessionKey,
+        reply_id: Option<u64>,
         result: Result<String, String>,
     },
 }

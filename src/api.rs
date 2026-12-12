@@ -165,6 +165,12 @@ pub enum ApiOperation {
         pane_id: Option<String>,
         data: Vec<u8>,
     },
+    UploadImage {
+        tab_id: String,
+        pane_id: Option<String>,
+        extension: String,
+        bytes: Vec<u8>,
+    },
     Close {
         tab_id: String,
         pane_id: Option<String>,
@@ -196,6 +202,18 @@ impl fmt::Debug for ApiOperation {
                 .field("pane_id", pane_id)
                 .field("data", &format_args!("[REDACTED; {} bytes]", data.len()))
                 .finish(),
+            Self::UploadImage {
+                tab_id,
+                pane_id,
+                extension,
+                bytes,
+            } => f
+                .debug_struct("UploadImage")
+                .field("tab_id", tab_id)
+                .field("pane_id", pane_id)
+                .field("extension", extension)
+                .field("bytes", &format_args!("[REDACTED; {} bytes]", bytes.len()))
+                .finish(),
             Self::Close { tab_id, pane_id } => f
                 .debug_struct("Close")
                 .field("tab_id", tab_id)
@@ -215,6 +233,7 @@ pub enum ApiReply {
     Opened(TabDto),
     Focused { tab_id: String, pane_id: String },
     Written { bytes: usize },
+    ImageUploaded { path: String },
     Closed,
     PaneResolved { pane_id: String },
 }

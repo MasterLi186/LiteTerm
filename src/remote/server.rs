@@ -3,10 +3,10 @@
 use std::{
     net::SocketAddr,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -27,6 +27,7 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use futures_util::{SinkExt, StreamExt};
 use liteterm_native_api as api;
 use serde::Deserialize;
@@ -49,6 +50,10 @@ pub const HEADER_HTTPS: &str = "x-liteterm-https";
 const MAX_REMOTE_BODY_BYTES: usize = 64 * 1024;
 const MAX_ACTIVE_REMOTE_WS: usize = 16;
 const WS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
+const MAX_WS_IMAGE_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
+const MAX_WS_IMAGE_CHUNKS: u32 = 512;
+const WS_IMAGE_UPLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+const WS_CONTROL_SEND_TIMEOUT: Duration = Duration::from_millis(500);
 const CSP_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
 #[derive(Clone)]
@@ -1240,7 +1245,62 @@ enum WsClientMsg {
         #[serde(default)]
         history_lines: Option<usize>,
     },
+    ImageBegin {
+        upload_id: String,
+        ext: String,
+        total_bytes: usize,
+        total_chunks: u32,
+    },
+    ImageChunk {
+        upload_id: String,
+        index: u32,
+        data_b64: String,
+    },
+    ImageCommit {
+        upload_id: String,
+    },
+    ImageCancel {
+        upload_id: String,
+    },
     Ping,
+}
+
+struct PendingWsImageUpload {
+    upload_id: String,
+    ext: &'static str,
+    expected_bytes: usize,
+    expected_chunks: u32,
+    next_index: u32,
+    bytes: Vec<u8>,
+}
+
+struct AtomicFlagResetGuard(Arc<AtomicBool>);
+
+impl Drop for AtomicFlagResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+async fn send_ws_control_json(out_tx: &mpsc::Sender<String>, value: serde_json::Value) -> bool {
+    let payload = value.to_string();
+    match tokio::time::timeout(WS_CONTROL_SEND_TIMEOUT, out_tx.send(payload)).await {
+        Ok(Ok(())) => true,
+        Ok(Err(_)) => false,
+        Err(_) => {
+            // 下游短暂背压时尝试非阻塞兜底，仍满则继续保持会话存活。
+            let _ = out_tx.try_send(value.to_string());
+            true
+        }
+    }
+}
+
+fn is_valid_upload_id(upload_id: &str) -> bool {
+    !upload_id.is_empty()
+        && upload_id.len() <= 64
+        && upload_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 /// 跨包多字节 UTF-8 拼接缓冲，保证发送给浏览器的每一段实时输出都是有效 UTF-8。
@@ -1555,6 +1615,8 @@ async fn run_terminal_ws_core(
     let mut pending_resync: Option<PendingResync> = None;
     let mut client_hidden = false;
     let mut dirty_while_hidden = false;
+    let mut pending_image: Option<PendingWsImageUpload> = None;
+    let image_commit_in_flight = Arc::new(AtomicBool::new(false));
 
     let (mut current_stream_id, mut last_sent_cursor) = match build_ws_snapshot_payload(
         &state.outputs,
@@ -1982,6 +2044,312 @@ async fn run_terminal_ws_core(
                             Err(mpsc::error::TrySendError::Closed(_))
                         ) {
                             break;
+                        }
+                    }
+                    WsClientMsg::ImageBegin {
+                        upload_id,
+                        ext,
+                        total_bytes,
+                        total_chunks,
+                    } => {
+                        if !is_valid_upload_id(&upload_id) {
+                            if !send_ws_control_json(
+                                &out_tx,
+                                serde_json::json!({
+                                    "type": "image_error",
+                                    "upload_id": upload_id,
+                                    "error": "无效的上传任务标识",
+                                }),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        if image_commit_in_flight.load(Ordering::Acquire) {
+                            if !send_ws_control_json(
+                                &out_tx,
+                                serde_json::json!({
+                                    "type": "image_error",
+                                    "upload_id": upload_id,
+                                    "error": "上一张图片仍在上传处理中，请稍候",
+                                }),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        let Some(normalized_ext) =
+                            crate::clipboard_image::normalize_image_extension(&ext)
+                        else {
+                            if !send_ws_control_json(
+                                &out_tx,
+                                serde_json::json!({
+                                    "type": "image_error",
+                                    "upload_id": upload_id,
+                                    "error": "不支持的图片格式（支持 PNG / JPG / WebP / GIF / BMP）",
+                                }),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            continue;
+                        };
+                        if total_bytes == 0 || total_bytes > MAX_WS_IMAGE_UPLOAD_BYTES {
+                            if !send_ws_control_json(
+                                &out_tx,
+                                serde_json::json!({
+                                    "type": "image_error",
+                                    "upload_id": upload_id,
+                                    "error": format!(
+                                        "图片大小超出限制（最大 {} MB）",
+                                        MAX_WS_IMAGE_UPLOAD_BYTES / (1024 * 1024)
+                                    ),
+                                }),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        if total_chunks == 0 || total_chunks > MAX_WS_IMAGE_CHUNKS {
+                            if !send_ws_control_json(
+                                &out_tx,
+                                serde_json::json!({
+                                    "type": "image_error",
+                                    "upload_id": upload_id,
+                                    "error": "图片分片数量超出限制",
+                                }),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        pending_image = Some(PendingWsImageUpload {
+                            upload_id: upload_id.clone(),
+                            ext: normalized_ext,
+                            expected_bytes: total_bytes,
+                            expected_chunks: total_chunks,
+                            next_index: 0,
+                            bytes: Vec::with_capacity(total_bytes.min(256 * 1024)),
+                        });
+                        if !send_ws_control_json(
+                            &out_tx,
+                            serde_json::json!({
+                                "type": "image_ack",
+                                "upload_id": upload_id,
+                                "next_index": 0,
+                            }),
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    WsClientMsg::ImageChunk {
+                        upload_id,
+                        index,
+                        data_b64,
+                    } => {
+                        let chunk_err = match pending_image.as_mut() {
+                            None => Some("未找到进行中的图片上传任务".to_string()),
+                            Some(pending) if pending.upload_id != upload_id => {
+                                Some("图片上传任务标识不匹配".to_string())
+                            }
+                            Some(pending) if index != pending.next_index => Some(format!(
+                                "图片分片序号不连续（期望 {}，收到 {}）",
+                                pending.next_index, index
+                            )),
+                            Some(_) if data_b64.len() > MAX_REMOTE_BODY_BYTES => {
+                                Some("单个图片分片过大".to_string())
+                            }
+                            Some(pending) => match BASE64.decode(data_b64.as_bytes()) {
+                                Err(_) => Some("图片分片 Base64 解码失败".to_string()),
+                                Ok(decoded) if decoded.is_empty() => {
+                                    Some("收到空的图片分片".to_string())
+                                }
+                                Ok(decoded) => {
+                                    let new_len = pending.bytes.len().saturating_add(decoded.len());
+                                    if new_len > pending.expected_bytes {
+                                        Some("图片分片累计字节数超出声明大小".to_string())
+                                    } else {
+                                        pending.bytes.extend_from_slice(&decoded);
+                                        pending.next_index += 1;
+                                        None
+                                    }
+                                }
+                            },
+                        };
+                        if let Some(error) = chunk_err {
+                            if pending_image
+                                .as_ref()
+                                .is_some_and(|pending| pending.upload_id == upload_id)
+                            {
+                                pending_image = None;
+                            }
+                            if !send_ws_control_json(
+                                &out_tx,
+                                serde_json::json!({
+                                    "type": "image_error",
+                                    "upload_id": upload_id,
+                                    "error": error,
+                                }),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        if let Some(pending) = pending_image.as_ref() {
+                            if !send_ws_control_json(
+                                &out_tx,
+                                serde_json::json!({
+                                    "type": "image_ack",
+                                    "upload_id": upload_id,
+                                    "next_index": pending.next_index,
+                                }),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    WsClientMsg::ImageCommit { upload_id } => {
+                        let Some(pending) = pending_image.take() else {
+                            if !send_ws_control_json(
+                                &out_tx,
+                                serde_json::json!({
+                                    "type": "image_error",
+                                    "upload_id": upload_id,
+                                    "error": "未找到待提交的图片上传任务",
+                                }),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            continue;
+                        };
+                        if pending.upload_id != upload_id {
+                            if !send_ws_control_json(
+                                &out_tx,
+                                serde_json::json!({
+                                    "type": "image_error",
+                                    "upload_id": upload_id,
+                                    "error": "图片上传任务标识不匹配",
+                                }),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        if pending.next_index != pending.expected_chunks
+                            || pending.bytes.len() != pending.expected_bytes
+                        {
+                            if !send_ws_control_json(
+                                &out_tx,
+                                serde_json::json!({
+                                    "type": "image_error",
+                                    "upload_id": upload_id,
+                                    "error": "图片数据不完整，上传已取消",
+                                }),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        if !crate::clipboard_image::has_valid_image_magic(&pending.bytes) {
+                            if !send_ws_control_json(
+                                &out_tx,
+                                serde_json::json!({
+                                    "type": "image_error",
+                                    "upload_id": upload_id,
+                                    "error": "文件内容不是有效的图片格式",
+                                }),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        if image_commit_in_flight
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_err()
+                        {
+                            if !send_ws_control_json(
+                                &out_tx,
+                                serde_json::json!({
+                                    "type": "image_error",
+                                    "upload_id": upload_id,
+                                    "error": "上一张图片仍在上传处理中，请稍候",
+                                }),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        let bridge = state.bridge.clone();
+                        let out_tx_clone = out_tx.clone();
+                        let tab_id_clone = tab_id.clone();
+                        let pane_id_clone = pane_id.clone();
+                        let in_flight_guard =
+                            AtomicFlagResetGuard(Arc::clone(&image_commit_in_flight));
+                        tokio::spawn(async move {
+                            let _guard = in_flight_guard;
+                            let deadline = Instant::now() + WS_IMAGE_UPLOAD_TIMEOUT;
+                            let reply = bridge
+                                .call_with_deadline(
+                                    api::ApiOperation::UploadImage {
+                                        tab_id: tab_id_clone,
+                                        pane_id: Some(pane_id_clone),
+                                        extension: pending.ext.to_string(),
+                                        bytes: pending.bytes,
+                                    },
+                                    deadline,
+                                )
+                                .await;
+                            let payload = match reply {
+                                Ok(api::ApiReply::ImageUploaded { path }) => serde_json::json!({
+                                    "type": "image_uploaded",
+                                    "upload_id": upload_id,
+                                    "path": path,
+                                }),
+                                Ok(_) => serde_json::json!({
+                                    "type": "image_error",
+                                    "upload_id": upload_id,
+                                    "error": "主线程返回了不匹配的上传响应",
+                                }),
+                                Err(error) => serde_json::json!({
+                                    "type": "image_error",
+                                    "upload_id": upload_id,
+                                    "error": error.message(),
+                                }),
+                            };
+                            let _ = send_ws_control_json(&out_tx_clone, payload).await;
+                        });
+                    }
+                    WsClientMsg::ImageCancel { upload_id } => {
+                        if pending_image
+                            .as_ref()
+                            .is_some_and(|pending| pending.upload_id == upload_id)
+                        {
+                            pending_image = None;
                         }
                     }
                     WsClientMsg::Ping => {

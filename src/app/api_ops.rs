@@ -464,6 +464,127 @@ impl App {
                         .map_err(|error| map_api_write_error(&error))?;
                     Ok(api::ApiReply::Written { bytes: data.len() })
                 }),
+            api::ApiOperation::UploadImage {
+                tab_id,
+                pane_id,
+                extension,
+                bytes,
+            } => {
+                let prepared =
+                    self.resolve_api_pane(&tab_id, pane_id.as_deref())
+                        .and_then(|pane_id| {
+                            if response.is_expired() {
+                                return Err(api::ApiError::timeout());
+                            }
+                            let index = self
+                                .tab_manager
+                                .find_by_id(&tab_id)
+                                .ok_or_else(|| api::ApiError::not_found("标签不存在"))?;
+                            let tab = &self.tab_manager.tabs[index];
+                            if !tab.tab_type.is_terminal()
+                                || matches!(tab.tab_type, TabType::Recording { .. })
+                            {
+                                return Err(api::ApiError::not_found("标签没有终端面板"));
+                            }
+                            let pane = tab
+                                .pane(&pane_id)
+                                .ok_or_else(|| api::ApiError::not_found("终端面板不存在"))?;
+                            if !matches!(pane.status, tab_manager::PaneStatus::Connected) {
+                                return Err(api::ApiError::not_found("终端写入通道尚未就绪"));
+                            }
+                            {
+                                let terminal = pane
+                                    .terminal
+                                    .lock()
+                                    .map_err(|_| api_internal("终端状态不可用"))?;
+                                if terminal.zmodem_active() {
+                                    return Err(api_conflict(
+                                        "zmodem_active",
+                                        "ZMODEM 传输期间不能上传图片",
+                                    ));
+                                }
+                            }
+                            let session = pane.completion.session().clone();
+                            match &tab.tab_type {
+                                TabType::Local { .. } => Ok((pane_id, session, None)),
+                                TabType::Ssh { params, .. } => {
+                                    Ok((pane_id, session, Some(params.user.clone())))
+                                }
+                                _ => Err(api::ApiError::bad_request(
+                                    "当前会话类型不支持图片上传（仅本地与 SSH 终端支持）",
+                                )),
+                            }
+                        });
+                match prepared {
+                    Err(error) => Err(error),
+                    Ok((pane_id, session, ssh_user)) => {
+                        self.pending_remote_image_uploads
+                            .retain(|_, sender| !sender.is_expired());
+                        self.next_remote_image_upload_id =
+                            self.next_remote_image_upload_id.wrapping_add(1).max(1);
+                        let reply_id = self.next_remote_image_upload_id;
+                        let source = clipboard_image::ClipboardImageSource::EncodedBytes {
+                            bytes,
+                            extension,
+                        };
+                        if let Some(ssh_user) = ssh_user {
+                            let remote_dir = clipboard_image::paste_directory_for_user(&ssh_user);
+                            let worker = self.sftp_workers.get(&pane_id).and_then(|worker| {
+                                (worker.tab_id() == tab_id
+                                    && worker.pane_id() == pane_id
+                                    && worker.session() == &session)
+                                    .then_some(worker)
+                            });
+                            let Some(worker) = worker else {
+                                let _ = response.respond(Err(api::ApiError::unavailable(
+                                    "SSH 尚未建立 SFTP 通道，暂无法上传图片",
+                                )));
+                                return true;
+                            };
+                            if let Err(error) =
+                                worker.send(sftp::SftpCommand::UploadClipboardImage {
+                                    session,
+                                    remote_dir,
+                                    reply_id: Some(reply_id),
+                                    source,
+                                })
+                            {
+                                let _ = response.respond(Err(api::ApiError::unavailable(format!(
+                                    "提交 SFTP 上传任务失败：{error}"
+                                ))));
+                                return true;
+                            }
+                            self.pending_remote_image_uploads.insert(reply_id, response);
+                            return true;
+                        }
+                        let proxy = self.proxy.clone();
+                        match std::thread::Builder::new()
+                            .name("liteterm-web-image".to_string())
+                            .spawn(move || {
+                                let result = clipboard_image::save_local_clipboard_image(source);
+                                let _ = proxy.send_event(UserEvent::ClipboardImageSaved {
+                                    tab_id,
+                                    pane_id,
+                                    session,
+                                    reply_id: Some(reply_id),
+                                    result,
+                                });
+                            }) {
+                            Ok(_) => {
+                                self.pending_remote_image_uploads.insert(reply_id, response);
+                            }
+                            Err(error) => {
+                                let _ = response.respond(Err(api::ApiError::new(
+                                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                    "internal_error",
+                                    format!("启动本地图片保存线程失败：{error}"),
+                                )));
+                            }
+                        }
+                        return true;
+                    }
+                }
+            }
             api::ApiOperation::Close { tab_id, pane_id } => {
                 let validation = self.resolve_api_pane(&tab_id, pane_id.as_deref());
                 validation.and_then(|_| {

@@ -32,6 +32,8 @@ pub enum ClipboardImageSource {
     },
     /// 剪贴板文本或 URI 指向的本机图片文件（如微信/钉钉/文件管理器复制的图片路径）。
     LocalFile { path: PathBuf, extension: String },
+    /// 已编码的图片字节流（如远程 Web 端经 WebSocket 分片上传的 PNG/JPEG/WebP 等）。
+    EncodedBytes { bytes: Vec<u8>, extension: String },
 }
 
 impl std::fmt::Debug for ClipboardImageSource {
@@ -51,6 +53,11 @@ impl std::fmt::Debug for ClipboardImageSource {
                 .debug_struct("LocalFile")
                 .field("extension", extension)
                 .finish_non_exhaustive(),
+            Self::EncodedBytes { bytes, extension } => formatter
+                .debug_struct("EncodedBytes")
+                .field("extension", extension)
+                .field("bytes_len", &bytes.len())
+                .finish(),
         }
     }
 }
@@ -228,6 +235,40 @@ fn local_paste_directory() -> PathBuf {
     ))
 }
 
+/// 校验图片扩展名是否在允许白名单内，返回小写规范扩展名。
+pub fn normalize_image_extension(ext: &str) -> Option<&'static str> {
+    let lower = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    IMAGE_EXTENSIONS
+        .iter()
+        .copied()
+        .find(|allowed| *allowed == lower)
+}
+
+/// 根据文件头魔数识别常见图片格式，返回与实际内容匹配的规范扩展名。
+pub fn detect_image_extension_from_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        return Some("png");
+    }
+    if bytes.len() >= 3 && bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Some("jpg");
+    }
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return Some("gif");
+    }
+    if bytes.len() >= 2 && bytes.starts_with(b"BM") {
+        return Some("bmp");
+    }
+    None
+}
+
+/// 校验已编码字节流的文件头魔数是否属于常见图片格式（PNG/JPEG/WebP/GIF/BMP）。
+pub fn has_valid_image_magic(bytes: &[u8]) -> bool {
+    detect_image_extension_from_magic(bytes).is_some()
+}
+
 /// 在后台线程将剪贴板图片转为待写入字节与纯 ASCII 文件名（无空格、无中文）。
 pub fn prepare_clipboard_image(
     source: ClipboardImageSource,
@@ -308,6 +349,29 @@ pub fn prepare_clipboard_image(
                 extension.as_str()
             } else {
                 "png"
+            };
+            Ok(PreparedClipboardImage {
+                bytes,
+                filename: build_paste_filename(safe_ext),
+            })
+        }
+        ClipboardImageSource::EncodedBytes {
+            bytes,
+            extension: _,
+        } => {
+            if bytes.is_empty() {
+                return Err("上传的图片数据为空".to_string());
+            }
+            if bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+                return Err(format!(
+                    "上传的图片过大（{:.1} MiB，超过 {} MiB 上限）",
+                    bytes.len() as f64 / (1024.0 * 1024.0),
+                    MAX_CLIPBOARD_IMAGE_BYTES / (1024 * 1024)
+                ));
+            }
+            // 以实际二进制魔数决定落盘扩展名，避免前端文件名扩展名与内容编码不一致。
+            let Some(safe_ext) = detect_image_extension_from_magic(&bytes) else {
+                return Err("不支持的图片内容格式（仅支持 PNG/JPEG/WebP/GIF/BMP）".to_string());
             };
             Ok(PreparedClipboardImage {
                 bytes,

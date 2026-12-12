@@ -304,15 +304,40 @@ impl App {
                 tab_id,
                 pane_id,
                 session,
+                reply_id,
                 result,
-            } => match result {
-                Ok(local_path) => {
-                    self.write_pane_user_paste(&tab_id, &pane_id, &session, &local_path);
+            } => {
+                let web_reply =
+                    reply_id.and_then(|id| self.pending_remote_image_uploads.remove(&id));
+                match result {
+                    Ok(local_path) => {
+                        let pasted =
+                            self.write_pane_user_paste(&tab_id, &pane_id, &session, &local_path);
+                        if let Some(sender) = web_reply {
+                            if pasted {
+                                let _ = sender
+                                    .respond(Ok(api::ApiReply::ImageUploaded { path: local_path }));
+                            } else {
+                                let _ = sender.respond(Err(api::ApiError::not_found(
+                                    "图片已保存，但目标终端已关闭、断开或正在传输 ZMODEM",
+                                )));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(sender) = web_reply {
+                            let _ = sender.respond(Err(api::ApiError::new(
+                                axum::http::StatusCode::BAD_GATEWAY,
+                                "image_upload_failed",
+                                error,
+                            )));
+                        } else {
+                            self.terminal_notice =
+                                Some(bounded_notice("截图粘贴保存失败：", &error));
+                        }
+                    }
                 }
-                Err(error) => {
-                    self.terminal_notice = Some(bounded_notice("截图粘贴保存失败：", &error));
-                }
-            },
+            }
             UserEvent::Zmodem {
                 tab_id,
                 pane_id,
@@ -466,11 +491,22 @@ impl App {
                     &mut self.drag_upload_transfer_ids,
                     &worker_event.event,
                 );
+                let web_image_reply_id = match &worker_event.event {
+                    sftp::SftpEvent::ClipboardImageUploaded { reply_id, .. } => *reply_id,
+                    _ => None,
+                };
                 let Some((tab_id, pane_id, event)) = take_current_sftp_worker_event(
                     &self.tab_manager,
                     &self.sftp_workers,
                     worker_event,
                 ) else {
+                    if let Some(reply_id) = web_image_reply_id {
+                        if let Some(sender) = self.pending_remote_image_uploads.remove(&reply_id) {
+                            let _ = sender.respond(Err(api::ApiError::not_found(
+                                "上传目标标签已关闭或已重连",
+                            )));
+                        }
+                    }
                     return;
                 };
 
@@ -505,16 +541,47 @@ impl App {
                         );
                     }
                     sftp::SftpEvent::ClipboardImageUploaded {
-                        session, result, ..
-                    } => match result {
-                        Ok(remote_path) => {
-                            self.write_pane_user_paste(&tab_id, &pane_id, &session, &remote_path);
+                        session,
+                        reply_id,
+                        result,
+                        ..
+                    } => {
+                        let web_reply =
+                            reply_id.and_then(|id| self.pending_remote_image_uploads.remove(&id));
+                        match result {
+                            Ok(remote_path) => {
+                                let pasted = self.write_pane_user_paste(
+                                    &tab_id,
+                                    &pane_id,
+                                    &session,
+                                    &remote_path,
+                                );
+                                if let Some(sender) = web_reply {
+                                    if pasted {
+                                        let _ = sender.respond(Ok(api::ApiReply::ImageUploaded {
+                                            path: remote_path,
+                                        }));
+                                    } else {
+                                        let _ = sender.respond(Err(api::ApiError::not_found(
+                                            "图片已上传，但目标终端已关闭、断开或正在传输 ZMODEM",
+                                        )));
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                if let Some(sender) = web_reply {
+                                    let _ = sender.respond(Err(api::ApiError::new(
+                                        axum::http::StatusCode::BAD_GATEWAY,
+                                        "image_upload_failed",
+                                        error,
+                                    )));
+                                } else {
+                                    self.terminal_notice =
+                                        Some(bounded_notice("截图粘贴上传失败：", &error));
+                                }
+                            }
                         }
-                        Err(error) => {
-                            self.terminal_notice =
-                                Some(bounded_notice("截图粘贴上传失败：", &error));
-                        }
-                    },
+                    }
                     event => {
                         let drag_upload_failure = match &event {
                             sftp::SftpEvent::TransferFinished { result, .. }

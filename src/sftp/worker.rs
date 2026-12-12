@@ -245,6 +245,7 @@ pub fn start_worker_for_pane(
                 SftpCommand::UploadClipboardImage {
                     session: command_session,
                     remote_dir,
+                    reply_id,
                     source,
                 } => {
                     let result =
@@ -278,6 +279,7 @@ pub fn start_worker_for_pane(
                     events.send(SftpEvent::ClipboardImageUploaded {
                         tab_id: tab_id.clone(),
                         session: command_session,
+                        reply_id,
                         result,
                     });
                 }
