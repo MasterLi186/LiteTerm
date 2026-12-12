@@ -46,6 +46,12 @@ const SYMBOLS = [
   "#", ";", "(", ")", "[", "]", "{", "}",
 ];
 
+const MAX_PENDING_OUTPUT_CHARS = 256 * 1024;
+const MAX_WRITE_CHUNK_CHARS = 64 * 1024;
+const AUTO_RESYNC_COOLDOWN_MS = 800;
+const STAGE_WIDTH_SYNC_INTERVAL_MS = 250;
+const VISIBILITY_WAKE_TIMEOUT_MS = 4000;
+
 let term = null;
 let generation = 0;
 let knownTabs = [];
@@ -56,6 +62,20 @@ let currentPane = null;
 let cursor = null;
 let streamId = null;
 let turn = Promise.resolve();
+let inFlightWrite = Promise.resolve();
+let pendingSnapshot = null;
+let pendingResize = null;
+let pendingOutputChunks = [];
+let pendingOutputChars = 0;
+let pendingOutputMeta = null;
+let pumpRunning = false;
+let postWriteLayoutFrame = 0;
+let stageWidthTimer = null;
+let lastStageWidthSyncAt = 0;
+let hiddenOutputSkipped = false;
+let lastAutoResyncAt = 0;
+let autoResyncTimer = null;
+let wakeHealthTimer = null;
 let pending = "";
 let flushTimer = null;
 let tabsTimer = null;
@@ -100,7 +120,45 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function clearWakeHealthTimer() {
+  if (wakeHealthTimer) {
+    clearTimeout(wakeHealthTimer);
+    wakeHealthTimer = null;
+  }
+}
+
+function cancelPostWriteLayout() {
+  if (postWriteLayoutFrame) {
+    cancelAnimationFrame(postWriteLayoutFrame);
+    postWriteLayoutFrame = 0;
+  }
+  if (stageWidthTimer) {
+    clearTimeout(stageWidthTimer);
+    stageWidthTimer = null;
+  }
+}
+
+function clearAutoResyncTimer() {
+  if (autoResyncTimer) {
+    clearTimeout(autoResyncTimer);
+    autoResyncTimer = null;
+  }
+}
+
+function resetTerminalQueue() {
+  clearWakeHealthTimer();
+  clearAutoResyncTimer();
+  cancelPostWriteLayout();
+  pendingSnapshot = null;
+  pendingResize = null;
+  pendingOutputChunks = [];
+  pendingOutputChars = 0;
+  pendingOutputMeta = null;
+  hiddenOutputSkipped = false;
+}
+
 function closeActiveSocket() {
+  resetTerminalQueue();
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
@@ -549,6 +607,11 @@ function isCellVisible(cell) {
 }
 
 function syncStageWidth() {
+  if (stageWidthTimer) {
+    clearTimeout(stageWidthTimer);
+    stageWidthTimer = null;
+  }
+  lastStageWidthSyncAt = performance.now();
   if (!term || !screenStage) return;
   const buf = term.buffer && term.buffer.active;
   const cw = cellWidthPx();
@@ -655,6 +718,39 @@ function scheduleStageHeightSync() {
     syncStageHeight();
     // 仅同步状态，不在此处调用 alignScreenToLivePosition，避免鼠标滚轮上翻回滚区时被抢先拉回底部。
     syncStickToBottom();
+  });
+}
+
+function scheduleStageWidthSync() {
+  if (!term || document.hidden) return;
+  const elapsed = performance.now() - lastStageWidthSyncAt;
+  if (elapsed >= STAGE_WIDTH_SYNC_INTERVAL_MS) {
+    syncStageWidth();
+    return;
+  }
+  if (stageWidthTimer) return;
+  stageWidthTimer = setTimeout(() => {
+    stageWidthTimer = null;
+    if (!term || document.hidden) return;
+    syncStageWidth();
+  }, Math.max(16, STAGE_WIDTH_SYNC_INTERVAL_MS - elapsed));
+}
+
+function schedulePostWriteLayout() {
+  if (postWriteLayoutFrame || document.hidden) return;
+  postWriteLayoutFrame = requestAnimationFrame(() => {
+    postWriteLayoutFrame = 0;
+    if (!term || document.hidden) return;
+    scheduleStageWidthSync();
+    syncStageHeight();
+    if (readerMode) {
+      scheduleReaderUpdate();
+    } else if (stickToBottom) {
+      alignScreenToLivePosition();
+      updateJumpBottomButton();
+    } else {
+      syncStickToBottom();
+    }
   });
 }
 
@@ -1223,6 +1319,216 @@ function encodeKey(event) {
   return null;
 }
 
+function writeToTermAsync(data) {
+  const promise = new Promise((resolve) => {
+    if (!term || !data) {
+      resolve();
+      return;
+    }
+    term.write(data, resolve);
+  });
+  inFlightWrite = promise;
+  return promise;
+}
+
+function sendSocketJson(payload) {
+  if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN) return false;
+  try {
+    activeSocket.send(JSON.stringify(payload));
+    return true;
+  } catch (_error) {
+    return false;
+  }
+}
+
+function requestSocketResync(historyLines = 500) {
+  return sendSocketJson({ type: "resync", history_lines: historyLines });
+}
+
+function sendVisibilityState(visible, resync = false, historyLines = 500) {
+  if (!visible) {
+    return sendSocketJson({ type: "visibility", visible: false });
+  }
+  return sendSocketJson({
+    type: "visibility",
+    visible: true,
+    resync: Boolean(resync),
+    history_lines: historyLines,
+  });
+}
+
+function armWakeHealthCheck(gen, sock) {
+  clearWakeHealthTimer();
+  wakeHealthTimer = setTimeout(() => {
+    wakeHealthTimer = null;
+    if (gen !== generation || activeSocket !== sock || document.hidden) return;
+    setStatus("检测到长时间后台后连接无响应，正在自动重连…");
+    connectWebSocket(gen, 0);
+  }, VISIBILITY_WAKE_TIMEOUT_MS);
+}
+
+function enqueueSnapshot(gen, msg) {
+  if (gen !== generation) return;
+  // 新快照完整替代此前所有未写入的旧输出与旧快照，彻底消除后台切回后重放过期日志。
+  clearAutoResyncTimer();
+  pendingSnapshot = msg;
+  pendingResize = null;
+  pendingOutputChunks = [];
+  pendingOutputChars = 0;
+  pendingOutputMeta = null;
+  hiddenOutputSkipped = false;
+  if (!document.hidden) {
+    kickTerminalPump(gen);
+  }
+}
+
+function enqueueResize(gen, cols, rows) {
+  if (gen !== generation) return;
+  if (document.hidden) {
+    hiddenOutputSkipped = true;
+    return;
+  }
+  pendingResize = { cols, rows };
+  kickTerminalPump(gen);
+}
+
+function enqueueOutput(gen, msg) {
+  if (gen !== generation) return;
+  if (document.hidden) {
+    // 后台标签页期间不再将输出积压进 JS 队列或 xterm WriteBuffer，切回前台时由 snapshot 一次性对齐。
+    hiddenOutputSkipped = true;
+    if (msg.stream_id !== undefined) streamId = msg.stream_id;
+    if (msg.cursor !== undefined) cursor = msg.cursor;
+    return;
+  }
+  if (msg.data) {
+    pendingOutputChunks.push(msg.data);
+    pendingOutputChars += msg.data.length;
+  }
+  pendingOutputMeta = { stream_id: msg.stream_id, cursor: msg.cursor };
+
+  // 若前台持续高刷屏导致本地积压超过上限，立即丢弃过期过渡帧并请求最新紧凑快照，避免越积越慢。
+  if (pendingOutputChars > MAX_PENDING_OUTPUT_CHARS) {
+    pendingOutputChunks = [];
+    pendingOutputChars = 0;
+    pendingOutputMeta = null;
+    const now = performance.now();
+    const elapsed = now - lastAutoResyncAt;
+    if (elapsed >= AUTO_RESYNC_COOLDOWN_MS) {
+      clearAutoResyncTimer();
+      lastAutoResyncAt = now;
+      requestSocketResync(500);
+    } else if (!autoResyncTimer) {
+      autoResyncTimer = setTimeout(() => {
+        autoResyncTimer = null;
+        if (gen !== generation || document.hidden) return;
+        lastAutoResyncAt = performance.now();
+        requestSocketResync(500);
+      }, Math.max(16, AUTO_RESYNC_COOLDOWN_MS - elapsed));
+    }
+    return;
+  }
+  kickTerminalPump(gen);
+}
+
+function takeOutputBatch() {
+  if (pendingOutputChunks.length === 0) return "";
+  if (pendingOutputChars <= MAX_WRITE_CHUNK_CHARS) {
+    const batch = pendingOutputChunks.join("");
+    pendingOutputChunks = [];
+    pendingOutputChars = 0;
+    return batch;
+  }
+  const taken = [];
+  let takenChars = 0;
+  while (pendingOutputChunks.length > 0 && takenChars < MAX_WRITE_CHUNK_CHARS) {
+    const piece = pendingOutputChunks[0];
+    if (takenChars > 0 && takenChars + piece.length > MAX_WRITE_CHUNK_CHARS) break;
+    pendingOutputChunks.shift();
+    pendingOutputChars = Math.max(0, pendingOutputChars - piece.length);
+    taken.push(piece);
+    takenChars += piece.length;
+  }
+  return taken.join("");
+}
+
+function kickTerminalPump(gen) {
+  if (pumpRunning || gen !== generation || document.hidden) return;
+  pumpRunning = true;
+  drainTerminalPump(gen).catch(() => {}).finally(() => {
+    pumpRunning = false;
+    if (
+      gen === generation
+      && !document.hidden
+      && (pendingSnapshot || pendingResize || pendingOutputChunks.length > 0)
+    ) {
+      kickTerminalPump(gen);
+    }
+  });
+}
+
+async function drainTerminalPump(gen) {
+  await inFlightWrite;
+  while (gen === generation && !document.hidden) {
+    if (pendingSnapshot) {
+      const msg = pendingSnapshot;
+      pendingSnapshot = null;
+      remoteBracketedPaste = Boolean(msg.bracketed_paste);
+      remoteCursorVisible = msg.cursor_visible !== false;
+      remoteAppCursor = Boolean(msg.app_cursor);
+      lastSnapshotText = typeof msg.text === "string" ? msg.text : null;
+      applyRemoteSize(msg.cols, msg.rows);
+      term.reset();
+      if (msg.ansi) {
+        await writeToTermAsync(msg.ansi);
+      }
+      if (gen !== generation) return;
+      streamId = msg.stream_id;
+      cursor = msg.cursor;
+      if (pendingSnapshot) continue;
+      syncStageWidth();
+      syncStageHeight();
+      if (readerMode) renderReaderNow();
+      else if (stickToBottom) revealCursor();
+      else syncStickToBottom();
+      setStatus(`已连接 ${currentTab.slice(0, 8)} · ${term.cols}×${term.rows} · 实时推送`);
+      continue;
+    }
+
+    if (pendingResize) {
+      const nextSize = pendingResize;
+      pendingResize = null;
+      applyRemoteSize(nextSize.cols, nextSize.rows);
+      if (!readerMode && stickToBottom) revealCursor();
+      else syncStickToBottom();
+      setStatus(`已连接 ${currentTab.slice(0, 8)} · ${term.cols}×${term.rows} · 实时推送`);
+      continue;
+    }
+
+    if (pendingOutputChunks.length > 0) {
+      const batch = takeOutputBatch();
+      const meta = pendingOutputMeta;
+      if (pendingOutputChunks.length === 0) {
+        pendingOutputMeta = null;
+      }
+      if (batch) {
+        updateTerminalModesFromAnsi(batch);
+        await writeToTermAsync(batch);
+      }
+      if (gen !== generation) return;
+      if (meta) {
+        streamId = meta.stream_id;
+        cursor = meta.cursor;
+      }
+      if (pendingSnapshot) continue;
+      schedulePostWriteLayout();
+      continue;
+    }
+
+    break;
+  }
+}
+
 async function selectPane(tabId, paneId) {
   currentTab = tabId;
   currentPane = paneId;
@@ -1241,17 +1547,15 @@ async function selectPane(tabId, paneId) {
   highlight();
   if (drawerQuery.matches) setDrawer(false);
   setStatus("正在连接终端…");
-  await afterTurn(async () => {
-    if (gen !== generation) return;
-    cursor = null;
-    streamId = null;
-    clearTerminalInputBuffer();
-    term.reset();
-    syncStageWidth();
-    syncStageHeight();
-    screen.scrollTop = 0;
-  });
+  await inFlightWrite;
   if (gen !== generation) return;
+  cursor = null;
+  streamId = null;
+  clearTerminalInputBuffer();
+  term.reset();
+  syncStageWidth();
+  syncStageHeight();
+  screen.scrollTop = 0;
   term.focus();
   if (wsSupported && typeof WebSocket === "function") {
     connectWebSocket(gen, 0);
@@ -1283,66 +1587,36 @@ function connectWebSocket(gen, attempt) {
   activeSocket = sock;
   sock.onopen = () => {
     if (gen !== generation || activeSocket !== sock) return;
+    clearWakeHealthTimer();
+    if (document.hidden) {
+      sendVisibilityState(false, false);
+    }
     setStatus("已建立实时通道，正在同步画面…");
   };
   sock.onmessage = (event) => {
     if (gen !== generation || activeSocket !== sock) return;
+    clearWakeHealthTimer();
     let msg;
     try {
       msg = JSON.parse(event.data);
     } catch (_error) {
       return;
     }
+    if (msg.type === "pong") {
+      return;
+    }
     if (msg.type === "snapshot") {
       receivedSnapshot = true;
       attempt = 0;
-      afterTurn(async () => {
-        if (gen !== generation) return;
-        remoteBracketedPaste = Boolean(msg.bracketed_paste);
-        remoteCursorVisible = msg.cursor_visible !== false;
-        remoteAppCursor = Boolean(msg.app_cursor);
-        lastSnapshotText = typeof msg.text === "string" ? msg.text : null;
-        applyRemoteSize(msg.cols, msg.rows);
-        term.reset();
-        if (msg.ansi) {
-          await new Promise((resolve) => term.write(msg.ansi, resolve));
-        }
-        syncStageWidth();
-        syncStageHeight();
-        streamId = msg.stream_id;
-        cursor = msg.cursor;
-        if (readerMode) renderReaderNow();
-        else if (stickToBottom) revealCursor();
-        else syncStickToBottom();
-        setStatus(`已连接 ${currentTab.slice(0, 8)} · ${term.cols}×${term.rows} · 实时推送`);
-      });
+      enqueueSnapshot(gen, msg);
       return;
     }
     if (msg.type === "output") {
-      afterTurn(async () => {
-        if (gen !== generation) return;
-        if (msg.data) {
-          updateTerminalModesFromAnsi(msg.data);
-          await new Promise((resolve) => term.write(msg.data, resolve));
-          syncStageWidth();
-          syncStageHeight();
-          if (readerMode) scheduleReaderUpdate();
-          else if (stickToBottom) revealCursor();
-          else syncStickToBottom();
-        }
-        streamId = msg.stream_id;
-        cursor = msg.cursor;
-      });
+      enqueueOutput(gen, msg);
       return;
     }
     if (msg.type === "resize") {
-      afterTurn(async () => {
-        if (gen !== generation) return;
-        applyRemoteSize(msg.cols, msg.rows);
-        if (!readerMode && stickToBottom) revealCursor();
-        else syncStickToBottom();
-        setStatus(`已连接 ${currentTab.slice(0, 8)} · ${term.cols}×${term.rows} · 实时推送`);
-      });
+      enqueueResize(gen, msg.cols, msg.rows);
       return;
     }
     if (msg.type === "closed") {
@@ -1357,7 +1631,10 @@ function connectWebSocket(gen, attempt) {
     // 关闭事件里统一处理重连或降级。
   };
   sock.onclose = async () => {
-    if (activeSocket === sock) activeSocket = null;
+    if (activeSocket === sock) {
+      clearWakeHealthTimer();
+      activeSocket = null;
+    }
     if (gen !== generation) return;
     let waitingForReady = false;
     if (!receivedSnapshot) {
@@ -2286,15 +2563,49 @@ document.querySelector("#resync").addEventListener("click", () => {
 });
 
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden || appView.style.display === "none") return;
+  if (appView.style.display === "none") return;
+  if (document.hidden) {
+    clearWakeHealthTimer();
+    cancelPostWriteLayout();
+    if (pendingOutputChunks.length > 0) {
+      pendingOutputChunks = [];
+      pendingOutputChars = 0;
+      pendingOutputMeta = null;
+      hiddenOutputSkipped = true;
+    }
+    sendVisibilityState(false, false);
+    return;
+  }
   refreshTabs().catch((error) => {
     if (error.status !== 401) setStatus(error.message);
   });
   if (!currentTab) return;
+  const gen = generation;
   if (activeSocket && activeSocket.readyState === WebSocket.OPEN) {
-    activeSocket.send(JSON.stringify({ type: "resync", history_lines: 500 }));
-  } else if (wsSupported && !activeSocket) {
-    connectWebSocket(generation, 0);
+    const needResync = hiddenOutputSkipped || pendingOutputChunks.length > 0;
+    pendingOutputChunks = [];
+    pendingOutputChars = 0;
+    pendingOutputMeta = null;
+    hiddenOutputSkipped = false;
+    if (sendVisibilityState(true, needResync, 500)) {
+      armWakeHealthCheck(gen, activeSocket);
+    } else {
+      connectWebSocket(gen, 0);
+      return;
+    }
+    if (pendingSnapshot || pendingResize) {
+      kickTerminalPump(gen);
+    } else if (term) {
+      syncStageWidth();
+      syncStageHeight();
+      if (readerMode) renderReaderNow();
+      else if (stickToBottom) revealCursor();
+      else syncStickToBottom();
+    }
+  } else if (activeSocket && activeSocket.readyState === WebSocket.CONNECTING) {
+    armWakeHealthCheck(gen, activeSocket);
+  } else if (wsSupported) {
+    connectWebSocket(gen, 0);
   }
 });
 

@@ -894,6 +894,9 @@ const TUNNELED_WS_SNAPSHOT_MAX_BYTES: usize = 160 * 1024;
 const DIRECT_WS_SNAPSHOT_MAX_BYTES: usize = 512 * 1024;
 const TUNNELED_RESYNC_QUIET_DELAY: Duration = Duration::from_millis(220);
 const TUNNELED_WINDOW_RESET_MARGIN: Duration = Duration::from_millis(60);
+const WS_OUTBOUND_CHANNEL_CAPACITY: usize = 32;
+const WS_OUTPUT_COALESCE_MAX_BYTES: usize = 16 * 1024;
+const WS_BACKPRESSURE_RESYNC_DELAY: Duration = Duration::from_millis(200);
 
 struct PendingResync {
     lines: usize,
@@ -933,20 +936,26 @@ impl TunnelSendBudget {
         }
     }
 
-    fn try_consume(&mut self, bytes: usize) -> bool {
+    fn can_consume(&mut self, bytes: usize) -> bool {
         if !self.enabled {
             return true;
         }
         let now = tokio::time::Instant::now();
         self.refresh(now);
-        if self.bytes_in_window.saturating_add(bytes) > TUNNELED_WS_WINDOW_BUDGET_BYTES {
-            return false;
-        }
-        self.bytes_in_window = self.bytes_in_window.saturating_add(bytes);
-        true
+        self.bytes_in_window.saturating_add(bytes) <= TUNNELED_WS_WINDOW_BUDGET_BYTES
     }
 
-    fn consume_snapshot(&mut self, bytes: usize) {
+    fn can_consume_snapshot(&mut self, bytes: usize) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        let now = tokio::time::Instant::now();
+        self.refresh(now);
+        self.bytes_in_window == 0
+            || self.bytes_in_window.saturating_add(bytes) <= TUNNELED_WS_WINDOW_BUDGET_BYTES
+    }
+
+    fn consume(&mut self, bytes: usize) {
         if !self.enabled {
             return;
         }
@@ -1224,6 +1233,13 @@ enum WsClientMsg {
         #[serde(default)]
         history_lines: Option<usize>,
     },
+    Visibility {
+        visible: bool,
+        #[serde(default)]
+        resync: bool,
+        #[serde(default)]
+        history_lines: Option<usize>,
+    },
     Ping,
 }
 
@@ -1347,7 +1363,7 @@ async fn run_direct_ws(
     guard: WsGuard,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let (out_tx, mut out_rx) = mpsc::channel::<String>(128);
+    let (out_tx, mut out_rx) = mpsc::channel::<String>(WS_OUTBOUND_CHANNEL_CAPACITY);
     let (in_tx, in_rx) = mpsc::channel::<String>(64);
 
     let core_task = tokio::spawn(run_terminal_ws_core(
@@ -1450,7 +1466,7 @@ pub async fn open_tunneled_ws(
         return Err((429, "WebSocket 连接数已达上限".to_string()));
     };
 
-    let (out_tx, out_rx) = mpsc::channel::<String>(128);
+    let (out_tx, out_rx) = mpsc::channel::<String>(WS_OUTBOUND_CHANNEL_CAPACITY);
     let (in_tx, in_rx) = mpsc::channel::<String>(64);
     tokio::spawn(run_terminal_ws_core(
         state,
@@ -1465,6 +1481,54 @@ pub async fn open_tunneled_ws(
         guard,
     ));
     Ok((in_tx, out_rx))
+}
+
+enum SnapshotDelivery {
+    Sent,
+    Deferred,
+    Closed,
+    SnapshotError,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_deliver_ws_snapshot(
+    outputs: &api::OutputRegistry,
+    tab_id: &str,
+    pane_id: &str,
+    lines: usize,
+    snapshot_max_bytes: usize,
+    budget: &mut TunnelSendBudget,
+    out_tx: &mpsc::Sender<String>,
+    current_stream_id: &mut u64,
+    last_sent_cursor: &mut u64,
+    pending_resync: &mut Option<PendingResync>,
+) -> SnapshotDelivery {
+    let Ok((stream_id, cursor, payload)) =
+        build_ws_snapshot_payload(outputs, tab_id, pane_id, lines, snapshot_max_bytes)
+    else {
+        return SnapshotDelivery::SnapshotError;
+    };
+    let payload_len = payload.len();
+    if !budget.can_consume_snapshot(payload_len) {
+        let deadline = budget.next_window_deadline();
+        *pending_resync = Some(PendingResync::schedule(lines, deadline));
+        return SnapshotDelivery::Deferred;
+    }
+    match out_tx.try_send(payload) {
+        Ok(()) => {
+            *current_stream_id = stream_id;
+            *last_sent_cursor = cursor;
+            budget.consume(payload_len);
+            *pending_resync = None;
+            SnapshotDelivery::Sent
+        }
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            let deadline = tokio::time::Instant::now() + WS_BACKPRESSURE_RESYNC_DELAY;
+            *pending_resync = Some(PendingResync::schedule(lines, deadline));
+            SnapshotDelivery::Deferred
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => SnapshotDelivery::Closed,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1489,6 +1553,8 @@ async fn run_terminal_ws_core(
     };
     let mut budget = TunnelSendBudget::new(tunneled);
     let mut pending_resync: Option<PendingResync> = None;
+    let mut client_hidden = false;
+    let mut dirty_while_hidden = false;
 
     let (mut current_stream_id, mut last_sent_cursor) = match build_ws_snapshot_payload(
         &state.outputs,
@@ -1498,7 +1564,7 @@ async fn run_terminal_ws_core(
         snapshot_max_bytes,
     ) {
         Ok((stream_id, cursor, text)) => {
-            budget.consume_snapshot(text.len());
+            budget.consume(text.len());
             if out_tx.send(text).await.is_err() {
                 return;
             }
@@ -1523,43 +1589,43 @@ async fn run_terminal_ws_core(
         tokio::select! {
             changed = revocation_rx.changed() => {
                 if changed.is_err() || !state.sessions.is_active(&session_token) {
-                    let _ = out_tx
-                        .send(
-                            serde_json::json!({
-                                "type": "closed",
-                                "stream_id": current_stream_id,
-                                "reason": "登录会话已下线，请重新登录",
-                            })
-                            .to_string(),
-                        )
-                        .await;
+                    let _ = out_tx.try_send(
+                        serde_json::json!({
+                            "type": "closed",
+                            "stream_id": current_stream_id,
+                            "reason": "登录会话已下线，请重新登录",
+                        })
+                        .to_string(),
+                    );
                     break;
                 }
             }
             _ = async {
                 match pending_resync.as_ref() {
-                    Some(resync) => tokio::time::sleep_until(resync.deadline).await,
-                    None => std::future::pending::<()>().await,
+                    Some(resync) if !client_hidden => tokio::time::sleep_until(resync.deadline).await,
+                    _ => std::future::pending::<()>().await,
                 }
             } => {
                 if let Some(resync) = pending_resync.take() {
+                    if client_hidden {
+                        dirty_while_hidden = true;
+                        continue;
+                    }
                     utf8.clear();
-                    match build_ws_snapshot_payload(
+                    match try_deliver_ws_snapshot(
                         &state.outputs,
                         &tab_id,
                         &pane_id,
                         resync.lines,
                         snapshot_max_bytes,
+                        &mut budget,
+                        &out_tx,
+                        &mut current_stream_id,
+                        &mut last_sent_cursor,
+                        &mut pending_resync,
                     ) {
-                        Ok((stream_id, cursor, payload)) => {
-                            current_stream_id = stream_id;
-                            last_sent_cursor = cursor;
-                            budget.consume_snapshot(payload.len());
-                            if out_tx.send(payload).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
+                        SnapshotDelivery::Sent | SnapshotDelivery::Deferred => {}
+                        SnapshotDelivery::Closed | SnapshotDelivery::SnapshotError => break,
                     }
                 }
             }
@@ -1569,34 +1635,121 @@ async fn run_terminal_ws_core(
                         if stream_id != current_stream_id || cursor <= last_sent_cursor {
                             continue;
                         }
-                        let start_cursor = cursor.saturating_sub(data.len() as u64);
-                        let slice = if start_cursor < last_sent_cursor {
-                            let skip = usize::try_from(last_sent_cursor - start_cursor)
-                                .unwrap_or(data.len())
-                                .min(data.len());
-                            &data[skip..]
-                        } else {
-                            &data[..]
-                        };
-                        last_sent_cursor = cursor;
+                        if client_hidden {
+                            last_sent_cursor = cursor;
+                            dirty_while_hidden = true;
+                            continue;
+                        }
                         if let Some(resync) = pending_resync.as_mut() {
+                            last_sent_cursor = cursor;
                             // 爆发输出折叠期间跳过过渡帧，把静默补发延后但不超过固定硬上限，避免持续输出饿死快照。
                             let quiet = tokio::time::Instant::now() + TUNNELED_RESYNC_QUIET_DELAY;
                             resync.deadline = resync.deadline.max(quiet.min(resync.hard_cap));
                             continue;
                         }
-                        let text = utf8.push(slice);
+
+                        // 将当前广播队列里已就绪的连续输出碎包合并为一帧，显著降低高刷屏时的 JSON 与前端渲染开销。
+                        let mut coalesced = Vec::with_capacity(data.len().min(WS_OUTPUT_COALESCE_MAX_BYTES));
+                        let append_slice = |buf: &mut Vec<u8>, last: &mut u64, ev_cursor: u64, ev_data: &[u8]| {
+                            let start_cursor = ev_cursor.saturating_sub(ev_data.len() as u64);
+                            let slice = if start_cursor < *last {
+                                let skip = usize::try_from(*last - start_cursor)
+                                    .unwrap_or(ev_data.len())
+                                    .min(ev_data.len());
+                                &ev_data[skip..]
+                            } else {
+                                ev_data
+                            };
+                            buf.extend_from_slice(slice);
+                            *last = ev_cursor;
+                        };
+                        append_slice(&mut coalesced, &mut last_sent_cursor, cursor, &data);
+
+                        let mut deferred_resize: Option<(u16, u16)> = None;
+                        let mut deferred_closed = false;
+                        let mut deferred_lagged = false;
+                        while coalesced.len() < WS_OUTPUT_COALESCE_MAX_BYTES {
+                            match rx.try_recv() {
+                                Ok(api::StreamEvent::Output {
+                                    stream_id: next_sid,
+                                    cursor: next_cursor,
+                                    data: next_data,
+                                }) => {
+                                    if next_sid == current_stream_id && next_cursor > last_sent_cursor {
+                                        append_slice(&mut coalesced, &mut last_sent_cursor, next_cursor, &next_data);
+                                    }
+                                }
+                                Ok(api::StreamEvent::Resize {
+                                    stream_id: next_sid,
+                                    cols,
+                                    rows,
+                                }) => {
+                                    if next_sid == current_stream_id {
+                                        deferred_resize = Some((cols, rows));
+                                        break;
+                                    }
+                                }
+                                Ok(api::StreamEvent::Closed { stream_id: next_sid }) => {
+                                    if next_sid == current_stream_id {
+                                        deferred_closed = true;
+                                        break;
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                                    deferred_lagged = true;
+                                    break;
+                                }
+                                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                                Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
+                                    deferred_closed = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if deferred_lagged {
+                            utf8.clear();
+                            match try_deliver_ws_snapshot(
+                                &state.outputs,
+                                &tab_id,
+                                &pane_id,
+                                default_history_lines,
+                                snapshot_max_bytes,
+                                &mut budget,
+                                &out_tx,
+                                &mut current_stream_id,
+                                &mut last_sent_cursor,
+                                &mut pending_resync,
+                            ) {
+                                SnapshotDelivery::Sent | SnapshotDelivery::Deferred => continue,
+                                SnapshotDelivery::Closed | SnapshotDelivery::SnapshotError => break,
+                            }
+                        }
+
+                        let text = utf8.push(&coalesced);
                         if !text.is_empty() {
                             let payload = serde_json::json!({
                                 "type": "output",
-                                "stream_id": stream_id,
-                                "cursor": cursor,
+                                "stream_id": current_stream_id,
+                                "cursor": last_sent_cursor,
                                 "data": text,
                             })
                             .to_string();
-                            if budget.try_consume(payload.len()) {
-                                if out_tx.send(payload).await.is_err() {
-                                    break;
+                            let payload_len = payload.len();
+                            if budget.can_consume(payload_len) {
+                                match out_tx.try_send(payload) {
+                                    Ok(()) => budget.consume(payload_len),
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        // 下游发送通道已满（慢客户端或切后台尚未通知）：折叠为稍后补发快照，不阻塞事件循环。
+                                        utf8.clear();
+                                        let deadline = tokio::time::Instant::now()
+                                            + WS_BACKPRESSURE_RESYNC_DELAY;
+                                        pending_resync = Some(PendingResync::schedule(
+                                            default_history_lines,
+                                            deadline,
+                                        ));
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => break,
                                 }
                             } else {
                                 // 超过中转单秒安全预算：停止发过渡帧，等新窗口到来后直接下发最新紧凑快照。
@@ -1607,54 +1760,29 @@ async fn run_terminal_ws_core(
                                     Some(PendingResync::schedule(default_history_lines, deadline));
                             }
                         }
-                    }
-                    Ok(api::StreamEvent::Resize { stream_id, cols, rows }) => {
-                        if stream_id != current_stream_id {
-                            continue;
-                        }
-                        let payload = serde_json::json!({
-                            "type": "resize",
-                            "stream_id": stream_id,
-                            "cols": cols,
-                            "rows": rows,
-                        })
-                        .to_string();
-                        if out_tx.send(payload).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(api::StreamEvent::Closed { stream_id }) => {
-                        if stream_id != current_stream_id {
-                            continue;
-                        }
-                        let _ = out_tx
-                            .send(
-                                serde_json::json!({
-                                    "type": "closed",
-                                    "stream_id": stream_id,
-                                    "reason": "终端会话已结束或重连",
+
+                        if let Some((cols, rows)) = deferred_resize {
+                            if pending_resync.is_none() {
+                                let payload = serde_json::json!({
+                                    "type": "resize",
+                                    "stream_id": current_stream_id,
+                                    "cols": cols,
+                                    "rows": rows,
                                 })
-                                .to_string(),
-                            )
-                            .await;
-                        break;
-                    }
-                    Err(RecvError::Lagged(_)) => {
-                        utf8.clear();
-                        match build_ws_snapshot_payload(
-                            &state.outputs,
-                            &tab_id,
-                            &pane_id,
-                            default_history_lines,
-                            snapshot_max_bytes,
-                        ) {
-                            Ok((stream_id, cursor, payload)) => {
-                                if budget.try_consume(payload.len()) {
-                                    current_stream_id = stream_id;
-                                    last_sent_cursor = cursor;
-                                    pending_resync = None;
-                                    if out_tx.send(payload).await.is_err() {
-                                        break;
+                                .to_string();
+                                let payload_len = payload.len();
+                                if budget.can_consume(payload_len) {
+                                    match out_tx.try_send(payload) {
+                                        Ok(()) => budget.consume(payload_len),
+                                        Err(mpsc::error::TrySendError::Full(_)) => {
+                                            let deadline = tokio::time::Instant::now()
+                                                + WS_BACKPRESSURE_RESYNC_DELAY;
+                                            pending_resync = Some(PendingResync::schedule(
+                                                default_history_lines,
+                                                deadline,
+                                            ));
+                                        }
+                                        Err(mpsc::error::TrySendError::Closed(_)) => break,
                                     }
                                 } else {
                                     let deadline = budget.next_window_deadline();
@@ -1664,7 +1792,86 @@ async fn run_terminal_ws_core(
                                     ));
                                 }
                             }
-                            Err(_) => break,
+                        }
+                        if deferred_closed {
+                            let _ = out_tx.try_send(
+                                serde_json::json!({
+                                    "type": "closed",
+                                    "stream_id": current_stream_id,
+                                    "reason": "终端会话已结束或重连",
+                                })
+                                .to_string(),
+                            );
+                            break;
+                        }
+                    }
+                    Ok(api::StreamEvent::Resize { stream_id, cols, rows }) => {
+                        if stream_id != current_stream_id {
+                            continue;
+                        }
+                        if client_hidden {
+                            dirty_while_hidden = true;
+                            continue;
+                        }
+                        let payload = serde_json::json!({
+                            "type": "resize",
+                            "stream_id": stream_id,
+                            "cols": cols,
+                            "rows": rows,
+                        })
+                        .to_string();
+                        match out_tx.try_send(payload) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                let deadline =
+                                    tokio::time::Instant::now() + WS_BACKPRESSURE_RESYNC_DELAY;
+                                pending_resync =
+                                    Some(PendingResync::schedule(default_history_lines, deadline));
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        }
+                    }
+                    Ok(api::StreamEvent::Closed { stream_id }) => {
+                        if stream_id != current_stream_id {
+                            continue;
+                        }
+                        let _ = out_tx.try_send(
+                            serde_json::json!({
+                                "type": "closed",
+                                "stream_id": stream_id,
+                                "reason": "终端会话已结束或重连",
+                            })
+                            .to_string(),
+                        );
+                        break;
+                    }
+                    Err(RecvError::Lagged(_)) => {
+                        if client_hidden {
+                            dirty_while_hidden = true;
+                            continue;
+                        }
+                        if pending_resync
+                            .as_ref()
+                            .is_some_and(|resync| tokio::time::Instant::now() < resync.deadline)
+                        {
+                            // 已有未到期的快照计划（受中转预算或背压节流），避免在高频 lag 期间反复构建并丢弃快照。
+                            continue;
+                        }
+                        utf8.clear();
+                        match try_deliver_ws_snapshot(
+                            &state.outputs,
+                            &tab_id,
+                            &pane_id,
+                            default_history_lines,
+                            snapshot_max_bytes,
+                            &mut budget,
+                            &out_tx,
+                            &mut current_stream_id,
+                            &mut last_sent_cursor,
+                            &mut pending_resync,
+                        ) {
+                            SnapshotDelivery::Sent | SnapshotDelivery::Deferred => {}
+                            SnapshotDelivery::Closed | SnapshotDelivery::SnapshotError => break,
                         }
                     }
                     Err(RecvError::Closed) => break,
@@ -1691,49 +1898,97 @@ async fn run_terminal_ws_core(
                             })
                             .await
                         {
-                            let _ = out_tx
-                                .send(
-                                    serde_json::json!({
-                                        "type": "error",
-                                        "code": error.code(),
-                                        "error": error.message(),
-                                    })
-                                    .to_string(),
-                                )
-                                .await;
+                            let _ = out_tx.try_send(
+                                serde_json::json!({
+                                    "type": "error",
+                                    "code": error.code(),
+                                    "error": error.message(),
+                                })
+                                .to_string(),
+                            );
                         }
                     }
                     WsClientMsg::Resync { history_lines } => {
+                        if client_hidden {
+                            dirty_while_hidden = true;
+                            continue;
+                        }
                         utf8.clear();
                         let lines = history_lines
                             .unwrap_or(default_history_lines)
                             .min(api::MAX_SNAPSHOT_HISTORY_LINES);
-                        if let Ok((stream_id, cursor, payload)) = build_ws_snapshot_payload(
-                            &state.outputs,
-                            &tab_id,
-                            &pane_id,
-                            lines,
-                            snapshot_max_bytes,
+                        if matches!(
+                            try_deliver_ws_snapshot(
+                                &state.outputs,
+                                &tab_id,
+                                &pane_id,
+                                lines,
+                                snapshot_max_bytes,
+                                &mut budget,
+                                &out_tx,
+                                &mut current_stream_id,
+                                &mut last_sent_cursor,
+                                &mut pending_resync,
+                            ),
+                            SnapshotDelivery::Closed
                         ) {
-                            if budget.try_consume(payload.len()) {
-                                current_stream_id = stream_id;
-                                last_sent_cursor = cursor;
-                                pending_resync = None;
-                                if out_tx.send(payload).await.is_err() {
-                                    break;
-                                }
-                            } else {
-                                let deadline = budget.next_window_deadline();
-                                pending_resync = Some(PendingResync::schedule(lines, deadline));
+                            break;
+                        }
+                    }
+                    WsClientMsg::Visibility {
+                        visible,
+                        resync,
+                        history_lines,
+                    } => {
+                        if !visible {
+                            client_hidden = true;
+                            if pending_resync.take().is_some() {
+                                dirty_while_hidden = true;
                             }
+                            utf8.clear();
+                            continue;
+                        }
+                        let needs_snapshot =
+                            dirty_while_hidden || resync || pending_resync.is_some();
+                        client_hidden = false;
+                        dirty_while_hidden = false;
+                        if needs_snapshot {
+                            utf8.clear();
+                            let lines = history_lines
+                                .unwrap_or(default_history_lines)
+                                .min(api::MAX_SNAPSHOT_HISTORY_LINES);
+                            match try_deliver_ws_snapshot(
+                                &state.outputs,
+                                &tab_id,
+                                &pane_id,
+                                lines,
+                                snapshot_max_bytes,
+                                &mut budget,
+                                &out_tx,
+                                &mut current_stream_id,
+                                &mut last_sent_cursor,
+                                &mut pending_resync,
+                            ) {
+                                SnapshotDelivery::Sent | SnapshotDelivery::SnapshotError => {}
+                                SnapshotDelivery::Deferred => {
+                                    // 快照受预算/背压延迟发送时先回一帧 pong，确认链路存活。
+                                    let _ = out_tx
+                                        .try_send(serde_json::json!({ "type": "pong" }).to_string());
+                                }
+                                SnapshotDelivery::Closed => break,
+                            }
+                        } else if matches!(
+                            out_tx.try_send(serde_json::json!({ "type": "pong" }).to_string()),
+                            Err(mpsc::error::TrySendError::Closed(_))
+                        ) {
+                            break;
                         }
                     }
                     WsClientMsg::Ping => {
-                        if out_tx
-                            .send(serde_json::json!({ "type": "pong" }).to_string())
-                            .await
-                            .is_err()
-                        {
+                        if matches!(
+                            out_tx.try_send(serde_json::json!({ "type": "pong" }).to_string()),
+                            Err(mpsc::error::TrySendError::Closed(_))
+                        ) {
                             break;
                         }
                     }
