@@ -310,6 +310,7 @@ pub(crate) fn format_uptime(secs: u64) -> String {
     }
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 fn process_refresh_kind() -> ProcessRefreshKind {
     ProcessRefreshKind::nothing()
         .with_cpu()
@@ -539,63 +540,335 @@ fn process_resident_memory(pid: u32, process: &sysinfo::Process) -> u64 {
 }
 
 #[cfg(target_os = "windows")]
-fn private_working_set_bytes(pid: u32) -> Option<u64> {
-    use std::mem::size_of;
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::ProcessStatus::{
-        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX, PROCESS_MEMORY_COUNTERS_EX2,
-    };
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+struct OwnedWinHandle(windows_sys::Win32::Foundation::HANDLE);
 
-    // SAFETY: `pid` is copied from sysinfo's process snapshot; OpenProcess does not borrow any
-    // caller-owned memory, and a null handle is handled before any subsequent FFI call.
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if handle.is_null() {
+#[cfg(target_os = "windows")]
+impl OwnedWinHandle {
+    fn open_process_query(pid: u32) -> Option<Self> {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        // SAFETY: `pid` 来自本机进程枚举，仅申请最小只读查询权限；空指针和无效句柄立即拦截。
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        (!handle.is_null() && handle != INVALID_HANDLE_VALUE).then_some(Self(handle))
+    }
+
+    fn raw(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        self.0
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for OwnedWinHandle {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` 来自成功的 OpenProcess 调用，且仅在 Drop 时释放一次，避免内核句柄泄漏。
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[inline]
+const fn windows_filetime_to_u64(ft: windows_sys::Win32::Foundation::FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_query_process_memory(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> Option<(u64, u64)> {
+    use std::mem::size_of;
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+        PROCESS_MEMORY_COUNTERS_EX2,
+    };
+
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `counters` 已完整初始化且 `cb` 为 EX2 精确字节大小，句柄在调用期间有效。
+    let ex2_ok = unsafe {
+        GetProcessMemoryInfo(
+            handle,
+            (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX2).cast::<PROCESS_MEMORY_COUNTERS>(),
+            counters.cb,
+        )
+    } != 0;
+    if ex2_ok {
+        return Some((
+            counters.PrivateWorkingSetSize as u64,
+            counters.PrivateUsage as u64,
+        ));
+    }
+
+    // 较旧 Windows 不支持 EX2 时回退到 EX，保持任务管理器指标可用。
+    let mut legacy = PROCESS_MEMORY_COUNTERS_EX {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `legacy` 已完整初始化且 `cb` 为 EX 精确字节大小。
+    let legacy_ok = unsafe {
+        GetProcessMemoryInfo(
+            handle,
+            (&mut legacy as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
+            legacy.cb,
+        )
+    } != 0;
+    legacy_ok.then_some((legacy.WorkingSetSize as u64, legacy.PrivateUsage as u64))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_query_process_image_basename(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    buf: &mut Vec<u16>,
+) -> Option<String> {
+    use windows_sys::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
+
+    if buf.len() < 1024 {
+        buf.resize(1024, 0);
+    }
+    let mut len = buf.len() as u32;
+    // SAFETY: `buf` 指向有效可写 UTF-16 缓冲区，长度由 `len` 传入并在成功后返回写入字符数。
+    let ok = unsafe {
+        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len)
+    } != 0;
+    if !ok || len == 0 {
         return None;
     }
+    let written = (len as usize).min(buf.len());
+    let full = String::from_utf16_lossy(&buf[..written]);
+    let base = full.rsplit(['\\', '/']).next().unwrap_or(full.as_str());
+    (!base.is_empty()).then(|| truncate_process_text(base, 1024))
+}
 
-    let result = (|| {
-        let mut counters = PROCESS_MEMORY_COUNTERS_EX2 {
-            cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
-            ..Default::default()
+/// Windows 轻量按 PID 查询进程名：直接通过 `OpenProcess` + `QueryFullProcessImageNameW`
+/// 并由 `OwnedWinHandle` 自动关闭句柄，完全绕过 `sysinfo` 的 `CreateToolhelp32Snapshot` 句柄泄漏。
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_query_process_name(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return Some("System Idle Process".to_string());
+    }
+    if pid == 4 {
+        return Some("System".to_string());
+    }
+    let handle = OwnedWinHandle::open_process_query(pid)?;
+    let mut buf = vec![0u16; 1024];
+    windows_query_process_image_basename(handle.raw(), &mut buf)
+}
+
+#[cfg(target_os = "windows")]
+fn private_working_set_bytes(pid: u32) -> Option<u64> {
+    let handle = OwnedWinHandle::open_process_query(pid)?;
+    windows_query_process_memory(handle.raw()).map(|(resident, _)| resident)
+}
+
+#[cfg(target_os = "windows")]
+struct WindowsProcCacheEntry {
+    creation_raw: u64,
+    proc_time: u64,
+    name: String,
+}
+
+/// Windows 原生进程采样器：使用 `EnumProcesses` + RAII `OpenProcess`/`CloseHandle`，
+/// 避免 `sysinfo` 0.34~0.40 在 Windows 上每次 `refresh_processes` 泄漏一个
+/// `CreateToolhelp32Snapshot` 内核快照句柄及对应内存映射段。
+#[cfg(target_os = "windows")]
+struct WindowsProcessSampler {
+    prev_system_total: u64,
+    prev_procs: std::collections::HashMap<u32, WindowsProcCacheEntry>,
+    pid_buf: Vec<u32>,
+    name_buf: Vec<u16>,
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsProcessSampler {
+    fn new() -> Self {
+        Self {
+            prev_system_total: 0,
+            prev_procs: std::collections::HashMap::new(),
+            pid_buf: vec![0u32; 2048],
+            name_buf: vec![0u16; 1024],
+        }
+    }
+
+    fn enum_pids(&mut self) -> usize {
+        use std::mem::size_of;
+        use windows_sys::Win32::System::ProcessStatus::EnumProcesses;
+
+        const MAX_PIDS: usize = 65_536;
+        if self.pid_buf.len() < 2048 {
+            self.pid_buf.resize(2048, 0);
+        }
+        for _ in 0..6 {
+            let mut bytes_needed = 0u32;
+            let cb = (self.pid_buf.len() * size_of::<u32>()) as u32;
+            // SAFETY: `pid_buf` 指向有效可写数组，`cb` 为其精确字节容量。
+            let ok =
+                unsafe { EnumProcesses(self.pid_buf.as_mut_ptr(), cb, &mut bytes_needed) } != 0;
+            if !ok {
+                return 0;
+            }
+            let count = (bytes_needed as usize) / size_of::<u32>();
+            if count < self.pid_buf.len() || self.pid_buf.len() >= MAX_PIDS {
+                return count.min(self.pid_buf.len());
+            }
+            let next_len = (self.pid_buf.len() * 2).min(MAX_PIDS);
+            self.pid_buf.resize(next_len, 0);
+        }
+        self.pid_buf.len()
+    }
+
+    fn collect(&mut self, num_cpus: usize) -> (Vec<ProcessInfo>, Vec<ProcessInfo>, ProcessStats) {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetProcessTimes, GetSystemTimes};
+
+        // Windows 1601-01-01 到 Unix 1970-01-01 的秒数差。
+        const WINDOWS_TO_UNIX_EPOCH_SECS: u64 = 11_644_473_600;
+
+        let mut idle_ft = FILETIME::default();
+        let mut sys_kernel_ft = FILETIME::default();
+        let mut sys_user_ft = FILETIME::default();
+        // SAFETY: 三个栈上 FILETIME 结构体均为有效可写指针。
+        let sys_times_ok =
+            unsafe { GetSystemTimes(&mut idle_ft, &mut sys_kernel_ft, &mut sys_user_ft) } != 0;
+        let sys_total = if sys_times_ok {
+            windows_filetime_to_u64(sys_kernel_ft)
+                .saturating_add(windows_filetime_to_u64(sys_user_ft))
+        } else {
+            0
         };
-        // SAFETY: `counters` is initialized writable storage with the exact EX2 size in `cb`.
-        // The API only writes through the valid process handle returned above.
-        let ex2_ok = unsafe {
-            GetProcessMemoryInfo(
-                handle,
-                (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX2)
-                    .cast::<windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS>(),
-                counters.cb,
-            )
-        } != 0;
-        if ex2_ok {
-            return Some(counters.PrivateWorkingSetSize as u64);
+        let delta_sys = if self.prev_system_total > 0 && sys_total > self.prev_system_total {
+            sys_total - self.prev_system_total
+        } else {
+            0
+        };
+        if sys_times_ok {
+            self.prev_system_total = sys_total;
         }
 
-        // PROCESS_MEMORY_COUNTERS_EX2 was added after the original PSAPI structure. Keep the
-        // monitor useful on older Windows by falling back to the older working-set field.
-        let mut legacy = PROCESS_MEMORY_COUNTERS_EX {
-            cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: `legacy` is initialized writable storage with the exact EX size in `cb`.
-        let legacy_ok = unsafe {
-            GetProcessMemoryInfo(
-                handle,
-                (&mut legacy as *mut PROCESS_MEMORY_COUNTERS_EX)
-                    .cast::<windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS>(),
-                legacy.cb,
-            )
-        } != 0;
-        legacy_ok.then_some(legacy.WorkingSetSize as u64)
-    })();
+        let pid_count = self.enum_pids();
+        let cpu_scale = num_cpus.max(1) as f32;
+        let mut process_stats = ProcessStats::default();
+        let mut next_procs = std::collections::HashMap::with_capacity(pid_count.min(4096));
+        let mut processes = Vec::with_capacity(pid_count.min(1024));
 
-    // SAFETY: `handle` came from a successful OpenProcess call and is closed exactly once here.
-    unsafe {
-        CloseHandle(handle);
+        for idx in 0..pid_count {
+            let pid = self.pid_buf[idx];
+            if pid == 0 {
+                continue;
+            }
+            process_stats.record_state("R");
+
+            let Some(handle) = OwnedWinHandle::open_process_query(pid) else {
+                continue;
+            };
+
+            let mut create_ft = FILETIME::default();
+            let mut exit_ft = FILETIME::default();
+            let mut kernel_ft = FILETIME::default();
+            let mut user_ft = FILETIME::default();
+            // SAFETY: 句柄由 OwnedWinHandle 持有且四个 FILETIME 均位于当前栈帧。
+            let times_ok = unsafe {
+                GetProcessTimes(
+                    handle.raw(),
+                    &mut create_ft,
+                    &mut exit_ft,
+                    &mut kernel_ft,
+                    &mut user_ft,
+                )
+            } != 0;
+            let creation_raw = if times_ok {
+                windows_filetime_to_u64(create_ft)
+            } else {
+                0
+            };
+            let proc_time = if times_ok {
+                windows_filetime_to_u64(kernel_ft).saturating_add(windows_filetime_to_u64(user_ft))
+            } else {
+                0
+            };
+
+            let prev_match = self
+                .prev_procs
+                .get(&pid)
+                .filter(|entry| entry.creation_raw == creation_raw && creation_raw != 0);
+
+            let cpu = match (prev_match, delta_sys > 0 && times_ok) {
+                (Some(prev), true) => {
+                    let delta_proc = proc_time.saturating_sub(prev.proc_time);
+                    let raw = 100.0 * (delta_proc as f32 / delta_sys as f32) * cpu_scale;
+                    if raw.is_finite() && raw >= 0.0 {
+                        raw
+                    } else {
+                        0.0
+                    }
+                }
+                _ => 0.0,
+            };
+
+            let name = if let Some(prev) = prev_match.filter(|entry| !entry.name.is_empty()) {
+                prev.name.clone()
+            } else if pid == 4 {
+                "System".to_string()
+            } else {
+                windows_query_process_image_basename(handle.raw(), &mut self.name_buf)
+                    .unwrap_or_else(|| format!("PID {pid}"))
+            };
+
+            let (resident_mem, private_commit) =
+                windows_query_process_memory(handle.raw()).unwrap_or((0, 0));
+            let start_secs = (creation_raw / 10_000_000).saturating_sub(WINDOWS_TO_UNIX_EPOCH_SECS);
+            let start_time = if creation_raw > 0 {
+                format_process_start_time(start_secs)
+            } else {
+                String::new()
+            };
+
+            next_procs.insert(
+                pid,
+                WindowsProcCacheEntry {
+                    creation_raw,
+                    proc_time,
+                    name: name.clone(),
+                },
+            );
+
+            processes.push(ProcessInfo {
+                pid,
+                user: String::new(),
+                state: "R".to_string(),
+                mem_mb: if private_commit > 0 {
+                    format_bytes(private_commit)
+                } else {
+                    "—".to_string()
+                },
+                mem_bytes: private_commit,
+                resident_mem_mb: format_bytes(resident_mem),
+                resident_mem_bytes: resident_mem,
+                cpu,
+                name: name.clone(),
+                command: name,
+                start_time,
+            });
+        }
+
+        // 每轮用活跃 PID 表替换旧缓存，确保已退出进程条目立即释放。
+        self.prev_procs = next_procs;
+
+        processes.sort_by(|a, b| {
+            b.cpu
+                .partial_cmp(&a.cpu)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.resident_mem_bytes.cmp(&a.resident_mem_bytes))
+        });
+        processes.truncate(100);
+
+        (processes, Vec::new(), process_stats)
     }
-    result
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -638,12 +911,6 @@ fn parse_linux_rss_anon_bytes(contents: &str) -> Option<u64> {
         let value = line.strip_prefix("RssAnon:")?.split_whitespace().next()?;
         value.parse::<u64>().ok()?.checked_mul(1024)
     })
-}
-
-#[cfg(target_os = "windows")]
-fn collect_process_application_memory(_pid: u32, process: &sysinfo::Process) -> Option<u64> {
-    // sysinfo exposes PROCESS_MEMORY_COUNTERS_EX::PrivateUsage here.
-    Some(process.virtual_memory())
 }
 
 #[cfg(target_os = "macos")]
@@ -716,6 +983,9 @@ pub struct MonitorCollector {
     disks: Disks,
     prev_rx: std::collections::HashMap<String, u64>,
     prev_tx: std::collections::HashMap<String, u64>,
+    last_collect_at: Option<std::time::Instant>,
+    #[cfg(target_os = "windows")]
+    windows_procs: WindowsProcessSampler,
 }
 
 impl MonitorCollector {
@@ -736,12 +1006,16 @@ impl MonitorCollector {
             disks,
             prev_rx: std::collections::HashMap::new(),
             prev_tx: std::collections::HashMap::new(),
+            last_collect_at: None,
+            #[cfg(target_os = "windows")]
+            windows_procs: WindowsProcessSampler::new(),
         }
     }
 
     pub fn collect(&mut self) -> MonitorData {
         self.sys.refresh_cpu_all();
         self.sys.refresh_memory();
+        #[cfg(not(target_os = "windows"))]
         self.sys
             .refresh_processes_specifics(ProcessesToUpdate::All, true, process_refresh_kind());
         self.networks.refresh(true);
@@ -817,90 +1091,115 @@ impl MonitorCollector {
         });
 
         // Processes (keep a bounded list; the process page re-sorts locally).
-        let mut process_stats = ProcessStats::default();
-        for process in self.sys.processes().values() {
-            process_stats.record_state(local_process_state(process.status()));
-        }
-        let mut processes: Vec<ProcessInfo> = self
-            .sys
-            .processes()
-            .values()
-            .map(|p| {
-                let resident_mem = process_resident_memory(p.pid().as_u32(), p);
-                let name = truncate_process_text(&p.name().to_string_lossy(), 1024);
-                ProcessInfo {
-                    pid: p.pid().as_u32(),
-                    user: truncate_process_text(
-                        &p.user_id()
-                            .map(|user| format!("{user:?}"))
-                            .unwrap_or_default(),
-                        256,
-                    ),
-                    state: local_process_state(p.status()).to_string(),
-                    mem_mb: "—".to_string(),
-                    mem_bytes: 0,
-                    resident_mem_mb: format_bytes(resident_mem),
-                    resident_mem_bytes: resident_mem,
-                    cpu: p.cpu_usage(),
-                    name: name.clone(),
-                    command: {
-                        let command = p
-                            .cmd()
-                            .iter()
-                            .map(|part| part.to_string_lossy())
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        if command.is_empty() {
-                            name
-                        } else {
-                            truncate_process_text(&command, 8 * 1024)
-                        }
-                    },
-                    start_time: format_process_start_time(p.start_time()),
-                }
-            })
-            .collect();
-        let zombie_processes = processes
-            .iter()
-            .filter(|process| process.state.starts_with('Z'))
-            .take(200)
-            .cloned()
-            .collect();
-        processes.sort_by(|a, b| {
-            b.cpu
-                .partial_cmp(&a.cpu)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        processes.truncate(100);
-        // Only enrich the bounded list. Reading one small status record per displayed process
-        // avoids scanning smaps and keeps the two-second monitor refresh inexpensive.
-        for info in &mut processes {
-            let Some(process) = self.sys.process(Pid::from_u32(info.pid)) else {
-                continue;
-            };
-            if let Some(bytes) = collect_process_application_memory(info.pid, process) {
-                info.mem_mb = format_bytes(bytes);
-                info.mem_bytes = bytes;
+        #[cfg(target_os = "windows")]
+        let (processes, zombie_processes, process_stats) =
+            self.windows_procs.collect(self.sys.cpus().len());
+
+        #[cfg(not(target_os = "windows"))]
+        let (processes, zombie_processes, process_stats) = {
+            let mut process_stats = ProcessStats::default();
+            for process in self.sys.processes().values() {
+                process_stats.record_state(local_process_state(process.status()));
             }
-        }
+            let mut processes: Vec<ProcessInfo> = self
+                .sys
+                .processes()
+                .values()
+                .map(|p| {
+                    let resident_mem = process_resident_memory(p.pid().as_u32(), p);
+                    let name = truncate_process_text(&p.name().to_string_lossy(), 1024);
+                    ProcessInfo {
+                        pid: p.pid().as_u32(),
+                        user: truncate_process_text(
+                            &p.user_id()
+                                .map(|user| format!("{user:?}"))
+                                .unwrap_or_default(),
+                            256,
+                        ),
+                        state: local_process_state(p.status()).to_string(),
+                        mem_mb: "—".to_string(),
+                        mem_bytes: 0,
+                        resident_mem_mb: format_bytes(resident_mem),
+                        resident_mem_bytes: resident_mem,
+                        cpu: p.cpu_usage(),
+                        name: name.clone(),
+                        command: {
+                            let command = p
+                                .cmd()
+                                .iter()
+                                .map(|part| part.to_string_lossy())
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            if command.is_empty() {
+                                name
+                            } else {
+                                truncate_process_text(&command, 8 * 1024)
+                            }
+                        },
+                        start_time: format_process_start_time(p.start_time()),
+                    }
+                })
+                .collect();
+            let zombie_processes = processes
+                .iter()
+                .filter(|process| process.state.starts_with('Z'))
+                .take(200)
+                .cloned()
+                .collect();
+            processes.sort_by(|a, b| {
+                b.cpu
+                    .partial_cmp(&a.cpu)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            processes.truncate(100);
+            // Only enrich the bounded list. Reading one small status record per displayed process
+            // avoids scanning smaps and keeps the two-second monitor refresh inexpensive.
+            for info in &mut processes {
+                let Some(process) = self.sys.process(Pid::from_u32(info.pid)) else {
+                    continue;
+                };
+                if let Some(bytes) = collect_process_application_memory(info.pid, process) {
+                    info.mem_mb = format_bytes(bytes);
+                    info.mem_bytes = bytes;
+                }
+            }
+            (processes, zombie_processes, process_stats)
+        };
 
         // Network
+        let now = std::time::Instant::now();
+        // 按需休眠恢复后的首轮采样间隔可能远超 2 秒，若直接按固定 /2 计算会制造假流量尖峰；
+        // 仅在连续采样窗口（0.25s~10s）内按真实时间间隔换算速率，否则刷新基线并归零。
+        let net_elapsed_secs = self
+            .last_collect_at
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f64())
+            .filter(|secs| (0.25..=10.0).contains(secs));
+        self.last_collect_at = Some(now);
         let mut net_interfaces = Vec::new();
+        let mut next_rx = std::collections::HashMap::with_capacity(self.networks.list().len());
+        let mut next_tx = std::collections::HashMap::with_capacity(self.networks.list().len());
         for (name, data) in self.networks.list() {
             let rx = data.total_received();
             let tx = data.total_transmitted();
             let prev_r = self.prev_rx.get(name).copied().unwrap_or(rx);
             let prev_t = self.prev_tx.get(name).copied().unwrap_or(tx);
-            let rx_rate = rx.saturating_sub(prev_r) / 2; // 2 second interval
-            let tx_rate = tx.saturating_sub(prev_t) / 2;
-            self.prev_rx.insert(name.clone(), rx);
-            self.prev_tx.insert(name.clone(), tx);
+            let (rx_rate, tx_rate) = match net_elapsed_secs {
+                Some(secs) => (
+                    (rx.saturating_sub(prev_r) as f64 / secs) as u64,
+                    (tx.saturating_sub(prev_t) as f64 / secs) as u64,
+                ),
+                None => (0, 0),
+            };
+            next_rx.insert(name.clone(), rx);
+            next_tx.insert(name.clone(), tx);
             net_interfaces.push(NetIfaceInfo {
                 name: name.clone(),
                 rx_rate,
                 tx_rate,
             });
         }
+        self.prev_rx = next_rx;
+        self.prev_tx = next_tx;
         // Sort by name, filter out lo
         net_interfaces.retain(|n| n.name != "lo");
         net_interfaces.sort_by(|a, b| a.name.cmp(&b.name));

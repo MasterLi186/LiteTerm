@@ -18,6 +18,10 @@ impl ApplicationHandler<UserEvent> for App {
                 window.request_redraw();
             }
         }
+        if self.window_minimized {
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+            return;
+        }
         let now = Instant::now();
         let selection_scrolled = self.tick_selection_auto_scroll(now);
         let selection_auto_scroll_active = self.selection_auto_scroll_lines != 0;
@@ -212,14 +216,41 @@ impl ApplicationHandler<UserEvent> for App {
         let proxy_mon = self.proxy.clone();
         let (local_refresh_tx, local_refresh_rx) = mpsc::sync_channel(1);
         self.local_monitor_refresh = Some(local_refresh_tx);
+        let monitor_active = Arc::clone(&self.local_monitor_active);
+        let monitor_stop = Arc::clone(&self.background_threads_stop);
         std::thread::spawn(move || {
-            let mut collector = monitor::MonitorCollector::new();
+            let mut collector: Option<monitor::MonitorCollector> = None;
             loop {
-                match local_refresh_rx.recv_timeout(std::time::Duration::from_secs(2)) {
-                    Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                if monitor_stop.load(Ordering::Acquire) {
+                    break;
                 }
-                let data = collector.collect();
+                if !monitor_active.load(Ordering::Acquire) {
+                    // 未展示本机监控或窗口已最小化时彻底休眠，避免无谓系统调用与资源占用。
+                    match local_refresh_rx.recv() {
+                        Ok(()) => {}
+                        Err(_) => break,
+                    }
+                    if monitor_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if !monitor_active.load(Ordering::Acquire) {
+                        continue;
+                    }
+                } else {
+                    match local_refresh_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                    if monitor_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if !monitor_active.load(Ordering::Acquire) {
+                        continue;
+                    }
+                }
+                let data = collector
+                    .get_or_insert_with(monitor::MonitorCollector::new)
+                    .collect();
                 if proxy_mon
                     .send_event(UserEvent::Monitor(monitor::MonitorEvent {
                         key: monitor::MonitorKey::Local,
@@ -235,17 +266,30 @@ impl ApplicationHandler<UserEvent> for App {
 
         // Cursor blink thread
         let proxy2 = self.proxy.clone();
+        let blink_active = Arc::clone(&self.cursor_blink_active);
+        let blink_stop = Arc::clone(&self.background_threads_stop);
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_millis(530));
+            if blink_stop.load(Ordering::Acquire) {
+                break;
+            }
+            if !blink_active.load(Ordering::Acquire) {
+                continue;
+            }
             if proxy2.send_event(UserEvent::Redraw).is_err() {
                 break;
             }
         });
 
         self.window = Some(window);
+        self.sync_background_activity();
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.background_threads_stop.store(true, Ordering::Release);
+        self.local_monitor_active.store(false, Ordering::Release);
+        self.cursor_blink_active.store(false, Ordering::Release);
+        self.local_monitor_refresh = None;
         self.save_workspace_session();
         self.save_window_state();
         if let Some(mut server) = self.api_server.take() {

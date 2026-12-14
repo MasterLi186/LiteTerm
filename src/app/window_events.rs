@@ -523,6 +523,20 @@ impl App {
             }
 
             WindowEvent::Resized(size) => {
+                let minimized = self
+                    .window
+                    .as_ref()
+                    .is_some_and(|window| window.is_minimized() == Some(true))
+                    || size.width == 0
+                    || size.height == 0;
+                if minimized {
+                    self.window_minimized = true;
+                    self.pending_terminal_redraw = None;
+                    self.sync_background_activity();
+                    return;
+                }
+                let was_minimized = self.window_minimized;
+                self.window_minimized = false;
                 debug_assert_eq!(
                     plan_window_geometry_update(WindowGeometryEventKind::Resized),
                     WindowGeometryUpdatePlan::ResizeSurfaceAndSyncAndRender,
@@ -540,6 +554,10 @@ impl App {
                     gpu.resize(size.width, size.height);
                 }
                 self.sync_terminal_size();
+                if was_minimized {
+                    self.force_terminal_render = true;
+                }
+                self.sync_background_activity();
                 self.do_render();
             }
 
@@ -579,6 +597,17 @@ impl App {
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
                 if focused {
+                    if let Some(window) = &self.window {
+                        let size = window.inner_size();
+                        if window.is_minimized() != Some(true)
+                            && size.width > 0
+                            && size.height > 0
+                            && self.window_minimized
+                        {
+                            self.window_minimized = false;
+                            self.force_terminal_render = true;
+                        }
+                    }
                     // 窗口获得焦点后重置修饰键状态（避免 Alt+Tab 残留）
                     self.modifiers = Modifiers::default();
                     // Native file dialogs temporarily disable platform IME.
@@ -606,6 +635,7 @@ impl App {
                         self.clear_selection();
                     }
                 }
+                self.sync_background_activity();
             }
 
             WindowEvent::Ime(ime_event) => {

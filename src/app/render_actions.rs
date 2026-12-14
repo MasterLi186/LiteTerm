@@ -128,6 +128,7 @@ impl App {
                     if font_changed {
                         self.sync_terminal_size();
                     }
+                    self.sync_background_activity();
                     window.request_redraw();
                 }
             }
@@ -438,6 +439,7 @@ impl App {
                     self.terminal_notice = Some(format!("保存侧边栏状态失败：{error}"));
                 }
                 self.sync_terminal_size();
+                self.sync_background_activity();
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }

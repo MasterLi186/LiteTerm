@@ -1,9 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::mem::{offset_of, size_of};
 use std::net::Ipv4Addr;
 use std::ptr;
 
-use sysinfo::{Pid, ProcessesToUpdate, System};
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, GetPerTcpConnectionEStats, SetPerTcpConnectionEStats,
@@ -23,15 +22,16 @@ const AF_INET: u32 = 2;
 /// `process_traffic_error` 中给出提示，界面显示为“需要以管理员身份运行”。
 pub(crate) fn collect_local() -> Result<NetworkDetailSnapshot, String> {
     let rows = enumerate_ipv4_connections()?;
-    let mut system = System::new();
-    system.refresh_processes(ProcessesToUpdate::All, true);
+    // 按 PID 缓存进程名，直接走 Win32 QueryFullProcessImageNameW（自动 CloseHandle），
+    // 避免 sysinfo 在 Windows 上通过 CreateToolhelp32Snapshot 泄漏快照句柄。
+    let mut name_cache: HashMap<u32, String> = HashMap::new();
 
     let mut connections = Vec::with_capacity(rows.len());
     let mut totals: BTreeMap<u32, (String, u64, u64)> = BTreeMap::new();
     let mut access_denied = false;
 
     for row in &rows {
-        let process = process_name(&system, row.dwOwningPid);
+        let process = process_name(&mut name_cache, row.dwOwningPid);
         connections.push(NetConnection {
             state: tcp_state_name(row.dwState),
             local_address: ipv4_endpoint(row.dwLocalAddr, row.dwLocalPort),
@@ -198,11 +198,11 @@ fn read_connection_bytes(row: &MIB_TCPROW_OWNER_PID) -> Result<Option<(u64, u64)
     Ok(Some((rod.DataBytesOut, rod.DataBytesIn)))
 }
 
-fn process_name(system: &System, pid: u32) -> String {
-    system
-        .process(Pid::from_u32(pid))
-        .map(|process| process.name().to_string_lossy().into_owned())
-        .unwrap_or_default()
+fn process_name(cache: &mut HashMap<u32, String>, pid: u32) -> String {
+    cache
+        .entry(pid)
+        .or_insert_with(|| crate::monitor::windows_query_process_name(pid).unwrap_or_default())
+        .clone()
 }
 
 fn ipv4_endpoint(address: u32, port: u32) -> String {

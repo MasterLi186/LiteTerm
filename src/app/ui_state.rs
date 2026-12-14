@@ -476,10 +476,48 @@ impl App {
         }
     }
 
+    pub(super) fn monitor_key_visible_in_ui(&self, key: &monitor::MonitorKey) -> bool {
+        let shown_in_sidebar =
+            self.sidebar.visible && self.tab_manager.active_monitor_key() == *key;
+        let shown_in_active_tab = self.tab_manager.active().is_some_and(|tab| {
+            matches!(
+                &tab.tab_type,
+                TabType::Process { key: tab_key, .. } | TabType::Network { key: tab_key, .. }
+                    if tab_key == key
+            )
+        });
+        shown_in_sidebar || shown_in_active_tab
+    }
+
+    /// 同步本机监控采集线程与光标闪烁线程的按需活跃状态，避免后台空转。
+    pub(super) fn sync_background_activity(&self) {
+        let local_monitor_needed =
+            !self.window_minimized && self.monitor_key_visible_in_ui(&monitor::MonitorKey::Local);
+        let was_monitor_active = self
+            .local_monitor_active
+            .swap(local_monitor_needed, Ordering::AcqRel);
+        if local_monitor_needed && !was_monitor_active {
+            if let Some(refresh) = &self.local_monitor_refresh {
+                let _ = refresh.try_send(());
+            }
+        }
+
+        let active_is_live_terminal = self.tab_manager.active().is_some_and(|tab| {
+            tab.tab_type.is_terminal() && !matches!(tab.tab_type, TabType::Recording { .. })
+        });
+        let cursor_blink_needed = !self.window_minimized
+            && self.window_focused
+            && self.settings.terminal.cursor_blink
+            && active_is_live_terminal;
+        self.cursor_blink_active
+            .store(cursor_blink_needed, Ordering::Release);
+    }
+
     pub(super) fn reconcile_remote_monitors(&mut self) {
         let required = self.tab_manager.remote_monitor_requirements();
         let actions = reconcile_actions(&required, &self.remote_monitor_params);
         self.apply_remote_monitor_actions(actions);
+        self.sync_background_activity();
     }
 
     pub(super) fn apply_remote_monitor_actions(&mut self, actions: RemoteMonitorReconcileActions) {

@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) mod api_ops;
 mod events;
@@ -54,6 +55,12 @@ pub(super) struct App {
     remote_monitor_generations: HashMap<monitor::MonitorKey, u64>,
     monitor_slots: HashMap<monitor::MonitorKey, monitor::MonitorSlot>,
     local_monitor_refresh: Option<mpsc::SyncSender<()>>,
+    /// 后台本机监控采集开关：仅在窗口未最小化且界面展示本机监控/进程/网络页时开启。
+    local_monitor_active: Arc<AtomicBool>,
+    /// 后台光标闪烁开关：仅在窗口获焦、未最小化且终端启用闪烁时唤醒重绘。
+    cursor_blink_active: Arc<AtomicBool>,
+    /// 通知后台采集与光标闪烁线程随应用退出停止。
+    background_threads_stop: Arc<AtomicBool>,
     next_remote_monitor_generation: u64,
     completion_request_id: u64,
     next_remote_image_upload_id: u64,
@@ -110,8 +117,9 @@ pub(super) struct App {
     show_terminal_menu: bool,
     terminal_menu_pos: egui::Pos2,
     terminal_menu_ignore_pointer_press_once: bool,
-    // 窗口焦点
+    // 窗口焦点与最小化状态
     window_focused: bool,
+    window_minimized: bool,
     // 设置
     settings: settings::Settings,
     settings_panel: settings_panel::SettingsPanel,
@@ -249,6 +257,9 @@ impl App {
             remote_monitor_generations: HashMap::new(),
             monitor_slots: HashMap::new(),
             local_monitor_refresh: None,
+            local_monitor_active: Arc::new(AtomicBool::new(false)),
+            cursor_blink_active: Arc::new(AtomicBool::new(false)),
+            background_threads_stop: Arc::new(AtomicBool::new(false)),
             next_remote_monitor_generation: 0,
             completion_request_id: 0,
             next_remote_image_upload_id: 0,
@@ -340,6 +351,7 @@ impl App {
             terminal_menu_pos: egui::Pos2::ZERO,
             terminal_menu_ignore_pointer_press_once: false,
             window_focused: true,
+            window_minimized: false,
             settings,
             settings_panel: settings_panel::SettingsPanel::default(),
             new_tab_selector: new_tab_selector::NewTabSelector::new(),

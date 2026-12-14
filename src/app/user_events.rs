@@ -9,6 +9,9 @@ impl App {
                 }
             }
             UserEvent::Redraw => {
+                if self.window_minimized {
+                    return;
+                }
                 let now = Instant::now();
                 let schedule = prepare_completion_redraw(
                     &mut self.completion_popup_snapshot,
@@ -37,15 +40,21 @@ impl App {
                 // 在渲染器里复用上一帧完整内容，不会呈现分块中间态。
             }
             UserEvent::Monitor(event) => {
+                let key = event.key.clone();
                 let _ = apply_monitor_event_and_update_sidebar(
                     &mut self.monitor_slots,
                     &mut self.sidebar,
                     event,
                     &self.remote_monitor_generations,
                 );
-                if let Some(window) = &self.window {
-                    window.request_redraw();
+                // 仅在窗口可见且界面正在展示该监控源时请求一次重绘；直接返回避免落入末尾
+                // 同步 do_render 导致每次监控刷新触发双重渲染。
+                if !self.window_minimized && self.monitor_key_visible_in_ui(&key) {
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
                 }
+                return;
             }
             UserEvent::ProcessDetail {
                 key,
@@ -63,11 +72,12 @@ impl App {
                     request_id,
                     result,
                 );
-                if applied {
+                if applied && !self.window_minimized {
                     if let Some(window) = &self.window {
                         window.request_redraw();
                     }
                 }
+                return;
             }
             UserEvent::NetworkDetail {
                 key,
@@ -76,13 +86,20 @@ impl App {
                 request_id,
                 result,
             } => {
+                let mut applied = false;
                 if monitor_event_is_current(&key, generation, &self.remote_monitor_generations) {
                     if let Some(state) = self.network_details.get_mut(&requester) {
                         if state.target() == &key {
-                            let _ = state.apply_snapshot(request_id, result.map(|value| *value));
+                            applied = state.apply_snapshot(request_id, result.map(|value| *value));
                         }
                     }
                 }
+                if applied && !self.window_minimized {
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
+                return;
             }
             UserEvent::ProcessKilled {
                 key,

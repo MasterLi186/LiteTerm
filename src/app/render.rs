@@ -4,14 +4,6 @@ use crate::tab_manager::PaneStatus;
 
 impl App {
     pub(super) fn do_render(&mut self) {
-        self.invalidate_completion_popup_snapshot();
-        let completion_popup_frame_epoch = self.completion_popup_epoch;
-        let elapsed = self.cursor_timer.elapsed().as_millis();
-        if elapsed >= 530 {
-            self.cursor_visible = !self.cursor_visible;
-            self.cursor_timer = Instant::now();
-        }
-
         if self.gpu.is_none() {
             return;
         }
@@ -19,6 +11,34 @@ impl App {
             Some(w) => w.clone(),
             None => return,
         };
+        let inner_size = window.inner_size();
+        // Windows 最小化时窗口尺寸变为 0x0 且交换链不可用；若继续执行 egui 排版与
+        // DX12 渲染提交，会持续触发无效提交/SurfaceError 并造成显存与提交内存增长。
+        if window.is_minimized() == Some(true) || inner_size.width == 0 || inner_size.height == 0 {
+            if !self.window_minimized {
+                self.window_minimized = true;
+                self.pending_terminal_redraw = None;
+                self.sync_background_activity();
+            }
+            return;
+        }
+        if self.window_minimized {
+            self.window_minimized = false;
+            self.force_terminal_render = true;
+            self.sync_background_activity();
+        }
+
+        self.invalidate_completion_popup_snapshot();
+        let completion_popup_frame_epoch = self.completion_popup_epoch;
+        if self.settings.terminal.cursor_blink && self.window_focused {
+            let elapsed = self.cursor_timer.elapsed().as_millis();
+            if elapsed >= 530 {
+                self.cursor_visible = !self.cursor_visible;
+                self.cursor_timer = Instant::now();
+            }
+        } else {
+            self.cursor_visible = true;
+        }
 
         let active_playback = self.tab_manager.active().and_then(|tab| {
             matches!(tab.tab_type, TabType::Recording { .. })
@@ -960,14 +980,35 @@ impl App {
         // 3. Get surface texture
         let output = match gpu.surface.get_current_texture() {
             Ok(t) => t,
-            Err(wgpu::SurfaceError::Lost) => {
-                if let Some(g) = &mut self.gpu {
-                    g.resize(g.width, g.height);
+            Err(err) => {
+                // 即使本帧未能拿到交换链纹理，也必须把 egui 本帧产生的纹理增删同步到
+                // egui_renderer，防止后续帧纹理表失步或泄漏已释放的 GPU 纹理。
+                if let Some(egui_renderer) = self.egui_renderer.as_mut() {
+                    for (id, delta) in &egui_output.textures_delta.set {
+                        egui_renderer.update_texture(&gpu.device, &gpu.queue, *id, delta);
+                    }
+                    for id in &egui_output.textures_delta.free {
+                        egui_renderer.free_texture(id);
+                    }
                 }
-                return;
-            }
-            Err(e) => {
-                log::warn!("Surface error: {:?}", e);
+                gpu.device.poll(wgpu::Maintain::Poll);
+                match err {
+                    wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
+                        let current = window.inner_size();
+                        if window.is_minimized() != Some(true)
+                            && current.width > 0
+                            && current.height > 0
+                        {
+                            if let Some(g) = &mut self.gpu {
+                                g.resize(current.width, current.height);
+                            }
+                            window.request_redraw();
+                        }
+                    }
+                    other => {
+                        log::warn!("Surface error: {:?}", other);
+                    }
+                }
                 return;
             }
         };
@@ -1084,7 +1125,7 @@ impl App {
         for (id, delta) in &egui_output.textures_delta.set {
             egui_renderer.update_texture(&gpu.device, &gpu.queue, *id, delta);
         }
-        let _cmd_bufs = egui_renderer.update_buffers(
+        let cmd_bufs = egui_renderer.update_buffers(
             &gpu.device,
             &gpu.queue,
             &mut encoder,
@@ -1116,10 +1157,16 @@ impl App {
             egui_renderer.free_texture(id);
         }
 
-        gpu.queue.submit(std::iter::once(encoder.finish()));
+        gpu.queue.submit(
+            cmd_bufs
+                .into_iter()
+                .chain(std::iter::once(encoder.finish())),
+        );
         // Wayland 下让 winit 按合成器帧回调节流 RedrawRequested；其他平台为空操作。
         window.pre_present_notify();
         output.present();
+        // 主动推进设备完成队列回收，避免 DX12 暂存缓冲与命令分配器长期滞留。
+        gpu.device.poll(wgpu::Maintain::Poll);
         publish_completion_popup_snapshot(
             &mut self.completion_popup_snapshot,
             rendered_completion_popup_snapshot,
@@ -1184,5 +1231,6 @@ impl App {
             window.request_redraw();
         }
         let _ = self.tunnel_registry.poll();
+        self.sync_background_activity();
     }
 }
