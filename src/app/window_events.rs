@@ -232,16 +232,15 @@ impl App {
                         return;
                     }
                 }
-                let logical_position = physical_to_egui_position(
-                    self.mouse_position,
-                    self.egui_ctx.pixels_per_point(),
-                );
+                let logical_position =
+                    physical_to_egui_position(self.mouse_position, self.pixels_per_point());
                 // 侧边栏顶部为 macOS 红黄绿按钮留出的空白条同样作为标题栏拖动区域。
                 let in_sidebar_titlebar = self.sidebar.visible
                     && self.sidebar.top_inset > 0.0
                     && logical_position.y < self.sidebar.top_inset
                     && logical_position.x < self.sidebar_width - 4.0;
-                self.pending_window_drag_origin = (!has_dialog
+                // 仅被真正模态弹窗遮挡时禁止拖窗；设置页作为普通标签页仍允许拖动标题栏。
+                self.pending_window_drag_origin = (!has_blocking_dialog
                     && (in_sidebar_titlebar
                         || self.tab_drag_state.title_drag_contains(logical_position)))
                 .then_some(self.mouse_position);
@@ -274,12 +273,15 @@ impl App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let current = (position.x, position.y);
+                // 必须在 egui 消费事件提前返回之前同步最新鼠标位置，否则指针移入标签栏/
+                // 侧边栏/窗口边缘时 mouse_position 会停留在旧坐标（或初始 0,0），导致点击
+                // 标题栏空白区无法命中 title_drag_rect（或误触发左上角边缘缩放）而无法拖窗。
+                self.mouse_position = current;
                 if self
                     .pending_window_drag_origin
                     .is_some_and(|origin| window_drag_threshold_reached(origin, current, 3.0))
                 {
                     self.pending_window_drag_origin = None;
-                    self.mouse_position = current;
                     if let Some(window) = &self.window {
                         match window.drag_window() {
                             Ok(()) => return,
@@ -480,6 +482,15 @@ impl App {
                             false
                         };
                         if !pass_through {
+                            if matches!(event, WindowEvent::CursorMoved { .. }) {
+                                if let Some(direction) =
+                                    self.window_resize_direction_at(self.mouse_position)
+                                {
+                                    if let Some(window) = &self.window {
+                                        window.set_cursor(CursorIcon::from(direction));
+                                    }
+                                }
+                            }
                             // modal 阻断 MouseInput 时取消手势，避免 stale left_mouse_gesture
                             if matches!(event, WindowEvent::MouseInput { .. })
                                 && terminal_input_blocked(
