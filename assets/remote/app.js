@@ -277,6 +277,8 @@ function ensureTerminal() {
     convertEol: false,
     disableStdin: true,
     scrollback: 3000,
+    // 与桌面端 SEMANTIC_SELECTION_DELIMITERS 保持一致：将 @ 作为分词边界，保留 ASCII `:`。
+    wordSeparator: ",;│`|&\"' ()[]{}<>@\t（）【】「」『』《》〈〉，。；：",
     theme: {
       background: "#0c0e13",
       foreground: "#ebe6dc",
