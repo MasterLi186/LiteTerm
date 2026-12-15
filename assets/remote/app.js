@@ -297,6 +297,7 @@ function ensureTerminal() {
   let lastFallbackCommitText = "";
   let lastFallbackCommitAt = 0;
   let lastMiddleClickAt = 0;
+  let rightClickTouchedField = false;
   termComposing = false;
   termSyncedValue = "";
 
@@ -321,6 +322,7 @@ function ensureTerminal() {
     if (!field || termComposing) return;
     if (field.value) field.value = "";
     termSyncedValue = "";
+    rightClickTouchedField = false;
   }
 
   function syncFieldDiff(forceReset = false) {
@@ -378,7 +380,9 @@ function ensureTerminal() {
       }
       // 阻止默认插入，避免桌面端 keydown 与后续 input 对同一按键重复发送。
       event.preventDefault();
-      if (field.value !== termSyncedValue) {
+      if (rightClickTouchedField) {
+        resetFieldBuffer();
+      } else if (field.value !== termSyncedValue) {
         syncFieldDiff(false);
       }
       if (data === "\u007f") {
@@ -399,6 +403,9 @@ function ensureTerminal() {
   });
 
   field.addEventListener("compositionstart", () => {
+    if (rightClickTouchedField) {
+      resetFieldBuffer();
+    }
     termComposing = true;
     field.dataset.composing = "1";
     revealCursor();
@@ -452,6 +459,21 @@ function ensureTerminal() {
       }
       return;
     }
+    if (type === "insertFromPaste") {
+      // 兜底：部分系统/输入法剪贴板（如 Win+V）可能绕过 paste 事件直接发 insertFromPaste；
+      // 不可因残留的 termSyncedValue 吞掉粘贴内容，也不可保留旧阴影缓冲干扰后续输入。
+      rightClickTouchedField = false;
+      if (field.value !== termSyncedValue) {
+        syncFieldDiff(false);
+        resetFieldBuffer();
+        return;
+      }
+      const rawPaste = (event.data || "").replace(/\r\n/g, "\n");
+      if (rawPaste) {
+        sendPasteText(rawPaste);
+      }
+      return;
+    }
     if (field.value !== termSyncedValue) {
       syncFieldDiff(false);
       return;
@@ -466,7 +488,6 @@ function ensureTerminal() {
       rawData
       && (
         type === "insertText"
-        || type === "insertFromPaste"
         || type === "insertFromDrop"
         || type === ""
       )
@@ -536,6 +557,9 @@ function ensureTerminal() {
       return;
     }
     if (event.button === 0) {
+      if (rightClickTouchedField) {
+        resetFieldBuffer();
+      }
       mouseDownPos = { x: event.clientX, y: event.clientY };
     }
   }, { capture: true });
@@ -584,24 +608,45 @@ function ensureTerminal() {
   screen.addEventListener("wheel", () => {
     requestAnimationFrame(syncStickToBottom);
   }, { passive: true });
+  // 右键菜单前同步并清空阴影缓冲：xterm 内部 rightClickHandler 会覆写 field.value = selectionText，
+  // 若不先清空 termSyncedValue，后续输入/粘贴做 diff 时会误发退格删除已输入文字。
+  screen.addEventListener("contextmenu", () => {
+    if (termComposing) return;
+    if (!rightClickTouchedField && field.value !== termSyncedValue) {
+      syncFieldDiff(false);
+    }
+    resetFieldBuffer();
+    rightClickTouchedField = true;
+  }, { capture: true });
+  function consumeScreenPaste(event) {
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation();
+  }
+  // 必须在捕获阶段拦截 paste：xterm.min.js 直接在 term.textarea 上绑定了冒泡阶段
+  // handlePasteEvent（内部会调用 stopPropagation 并把 textarea.value 置空），
+  // 冒泡阶段监听永远收不到粘贴事件，且 textarea.value 被置空后与残留的 termSyncedValue
+  // 失步，导致粘贴时误删已有文字或被 input 过滤器吞掉。
   screen.addEventListener("paste", (event) => {
+    consumeScreenPaste(event);
     // Linux X11 Chromium 在中键释放后仍可能对聚焦 textarea 补发一次原生 paste，去重忽略。
     if (lastMiddleClickAt > 0 && performance.now() - lastMiddleClickAt < 180) {
-      event.preventDefault();
       resetFieldBuffer();
       return;
     }
     const pastedFiles = extractClipboardFiles(event.clipboardData);
     if (pastedFiles.length > 0) {
-      event.preventDefault();
+      resetFieldBuffer();
       uploadFiles(pastedFiles);
       return;
     }
     const text = event.clipboardData && event.clipboardData.getData("text");
-    if (!text) return;
-    event.preventDefault();
+    if (!text) {
+      resetFieldBuffer();
+      return;
+    }
     sendPasteText(text);
-  });
+  }, { capture: true });
   fitRows();
   term.focus();
 }
