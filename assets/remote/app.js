@@ -11,9 +11,30 @@ const screenStage = document.querySelector("#screen-stage");
 const readerView = document.querySelector("#reader");
 const readerText = document.querySelector("#reader-text");
 const readerInfo = document.querySelector("#reader-info");
+const readerAltBanner = document.querySelector("#reader-alt-banner");
+const readerToTermButton = document.querySelector("#reader-to-term");
+const toggleSidebarButton = document.querySelector("#toggle-sidebar");
 const toggleReaderButton = document.querySelector("#toggle-reader");
+const toggleFitButton = document.querySelector("#toggle-fit");
+const toggleSyncPtyButton = document.querySelector("#toggle-sync-pty");
+const headerUploadButton = document.querySelector("#header-upload");
+const toggleDockButton = document.querySelector("#toggle-dock");
+const toggleImmersiveButton = document.querySelector("#toggle-immersive");
+const exitImmersiveButton = document.querySelector("#exit-immersive");
 const toggleToolsButton = document.querySelector("#toggle-tools");
 const toolsBar = document.querySelector("#tools");
+const footerEl = document.querySelector("footer");
+const touchDock = document.querySelector("#touch-dock");
+const auxModeSwitch = document.querySelector("#aux-mode-switch");
+const landscapeBar = document.querySelector("#landscape-bar");
+const landscapeQuick = document.querySelector("#landscape-quick");
+const landscapeUploadButton = document.querySelector("#landscape-upload");
+const expandLandscapeDockButton = document.querySelector("#expand-landscape-dock");
+const collapseLandscapeDockButton = document.querySelector("#collapse-landscape-dock");
+const fontDecButton = document.querySelector("#font-dec");
+const fontIncButton = document.querySelector("#font-inc");
+const fontResetButton = document.querySelector("#font-reset");
+const fontLabel = document.querySelector("#font-label");
 const promptInput = document.querySelector("#prompt-input");
 const promptSend = document.querySelector("#prompt-send");
 const promptPaste = document.querySelector("#prompt-paste");
@@ -23,6 +44,17 @@ const mainArea = document.querySelector("main");
 const jumpBottom = document.querySelector("#jump-bottom");
 const keys = document.querySelector("#keys");
 const symbolsBar = document.querySelector("#symbols");
+
+const LANDSCAPE_QUICK_KEYS = [
+  ["Esc", "\u001b"],
+  ["Tab", "\t"],
+  ["^C", "\u0003"],
+  ["↑", "\u001b[A"],
+  ["↓", "\u001b[B"],
+  ["←", "\u001b[D"],
+  ["→", "\u001b[C"],
+  ["↵", "\r"],
+];
 
 const KEYS = [
   ["Esc", "\u001b"],
@@ -102,10 +134,125 @@ let lastSnapshotText = null;
 let wsSupported = true;
 let activeInstancePid = null;
 let availableInstances = [];
-const drawerQuery = window.matchMedia("(max-width: 820px)");
+
+// ---------------------------------------------------------------------------
+// 三态响应式布局（desktop / mobile-portrait / mobile-landscape）与按形态独立记忆
+// ---------------------------------------------------------------------------
+const UI_PREFS_STORAGE_KEY = "liteterm.remote.ui.v1";
+const DEFAULT_UI_PREFS = {
+  desktop: {
+    view: "terminal",
+    fit: false,
+    syncPty: false,
+    fontSize: 14,
+    sidebarCollapsed: false,
+    dockOpen: false,
+  },
+  "mobile-portrait": {
+    view: "reader",
+    userPinnedView: false,
+    fit: false,
+    syncPty: false,
+    fontSize: 13,
+    auxMode: "keys",
+  },
+  "mobile-landscape": {
+    view: "terminal",
+    userPinnedView: false,
+    fit: true,
+    syncPty: false,
+    fontSize: 12,
+    auxMode: "keys",
+    landscapeDockOpen: false,
+    immersive: false,
+  },
+};
+
+function loadUiPrefs() {
+  const result = {
+    desktop: { ...DEFAULT_UI_PREFS.desktop },
+    "mobile-portrait": { ...DEFAULT_UI_PREFS["mobile-portrait"] },
+    "mobile-landscape": { ...DEFAULT_UI_PREFS["mobile-landscape"] },
+  };
+  try {
+    const raw = window.localStorage.getItem(UI_PREFS_STORAGE_KEY);
+    if (!raw) return result;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return result;
+    for (const key of Object.keys(result)) {
+      const savedGroup = parsed[key];
+      if (!savedGroup || typeof savedGroup !== "object") continue;
+      for (const prop of Object.keys(DEFAULT_UI_PREFS[key])) {
+        if (Object.prototype.hasOwnProperty.call(savedGroup, prop)) {
+          result[key][prop] = savedGroup[prop];
+        }
+      }
+    }
+  } catch (_error) {}
+  return result;
+}
+
+const uiPrefs = loadUiPrefs();
+function saveUiPrefs() {
+  try {
+    window.localStorage.setItem(UI_PREFS_STORAGE_KEY, JSON.stringify(uiPrefs));
+  } catch (_error) {}
+}
+
+function isLandscapeOrientation() {
+  if (window.screen && window.screen.orientation && typeof window.screen.orientation.type === "string") {
+    return window.screen.orientation.type.startsWith("landscape");
+  }
+  if (typeof window.orientation === "number") {
+    return Math.abs(window.orientation) === 90;
+  }
+  return window.innerWidth > window.innerHeight;
+}
+
+function detectLayoutMode() {
+  const vv = window.visualViewport;
+  const width = window.innerWidth || (vv ? vv.width : 1024);
+  const height = window.innerHeight || (vv ? vv.height : 768);
+  const coarse = window.matchMedia("(pointer: coarse)").matches
+    || ((navigator.maxTouchPoints || 0) > 0 && Math.min(width, height) <= 960);
+  const landscape = isLandscapeOrientation();
+  // 手机竖屏弹出软键盘时 innerHeight 会变矮，但 screen.orientation 仍为 portrait，避免误判为横屏。
+  if (landscape && ((coarse && height <= 560) || (!coarse && height <= 440 && width <= 960))) {
+    return "mobile-landscape";
+  }
+  if (coarse || width <= 820) {
+    return "mobile-portrait";
+  }
+  return "desktop";
+}
+
+let currentLayoutMode = detectLayoutMode();
+let fitWidthEnabled = false;
+let syncPtyEnabled = false;
+let userFontSize = 14;
+let lastContentCols = 0;
+let autoReaderSuspendedForAlt = false;
+let lastSyncedPtyCols = 0;
+let lastSyncedPtyRows = 0;
+let syncPtyTimer = null;
+let lastReaderSignature = "";
+let baselineViewportHeight = Math.max(window.innerHeight || 0, window.visualViewport ? window.visualViewport.height : 0);
+
+function isMobileLayout() {
+  return currentLayoutMode !== "desktop";
+}
+
+function currentModePrefs() {
+  return uiPrefs[currentLayoutMode] || uiPrefs.desktop;
+}
+
+function clampFontSize(size) {
+  const clamped = Math.max(7.5, Math.min(24, Number(size) || 14));
+  return Math.round(clamped * 2) / 2;
+}
 
 function setDrawer(open) {
-  const narrow = drawerQuery.matches;
+  const narrow = isMobileLayout();
   const shown = Boolean(open && narrow);
   document.body.classList.toggle("drawer-open", shown);
   document.querySelector("#drawer-backdrop").hidden = !shown;
@@ -121,6 +268,337 @@ function updateDrawerButton() {
   const button = document.querySelector("#open-drawer");
   const tab = knownTabs.find((item) => item.id === currentTab);
   button.textContent = tab && tab.label ? tab.label : "标签";
+}
+
+function updateFooterVisibility() {
+  if (!footerEl) return;
+  const anyVisible = (landscapeBar && !landscapeBar.hidden)
+    || (touchDock && !touchDock.hidden)
+    || (toolsBar && !toolsBar.hidden);
+  footerEl.classList.toggle("footer-hidden", !anyVisible);
+}
+
+function setAuxMode(mode, persist = true) {
+  const next = mode === "symbols" ? "symbols" : "keys";
+  if (currentLayoutMode !== "desktop") {
+    if (keys) keys.hidden = next !== "keys";
+    if (symbolsBar) symbolsBar.hidden = next !== "symbols";
+    if (auxModeSwitch) {
+      auxModeSwitch.textContent = next === "keys" ? "符号" : "按键";
+      auxModeSwitch.classList.toggle("on", next === "symbols");
+    }
+    if (persist) {
+      currentModePrefs().auxMode = next;
+      saveUiPrefs();
+    }
+  } else {
+    if (keys) keys.hidden = false;
+    if (symbolsBar) symbolsBar.hidden = false;
+  }
+}
+
+function applySidebarCollapsed(collapsed, persist = true) {
+  const on = Boolean(collapsed) && currentLayoutMode === "desktop";
+  document.body.classList.toggle("sidebar-collapsed", on);
+  if (toggleSidebarButton) {
+    toggleSidebarButton.setAttribute("aria-expanded", on ? "false" : "true");
+    toggleSidebarButton.classList.toggle("on", on);
+  }
+  if (persist && currentLayoutMode === "desktop") {
+    uiPrefs.desktop.sidebarCollapsed = Boolean(collapsed);
+    saveUiPrefs();
+  }
+}
+
+function applyDesktopDockOpen(open, persist = true) {
+  if (currentLayoutMode !== "desktop") return;
+  const shown = Boolean(open);
+  if (touchDock) touchDock.hidden = !shown;
+  if (landscapeBar) landscapeBar.hidden = true;
+  if (toggleDockButton) {
+    toggleDockButton.classList.toggle("on", shown);
+    toggleDockButton.setAttribute("aria-expanded", shown ? "true" : "false");
+  }
+  if (persist) {
+    uiPrefs.desktop.dockOpen = shown;
+    saveUiPrefs();
+  }
+  updateFooterVisibility();
+}
+
+function applyLandscapeDockOpen(open, persist = true) {
+  if (currentLayoutMode !== "mobile-landscape") return;
+  const shown = Boolean(open);
+  if (touchDock) touchDock.hidden = !shown;
+  if (landscapeBar) landscapeBar.hidden = shown;
+  if (persist) {
+    uiPrefs["mobile-landscape"].landscapeDockOpen = shown;
+    saveUiPrefs();
+  }
+  updateFooterVisibility();
+}
+
+function applyImmersiveLandscape(enabled, persist = true) {
+  const on = Boolean(enabled) && currentLayoutMode === "mobile-landscape";
+  document.body.classList.toggle("immersive-landscape", on);
+  if (toggleImmersiveButton) {
+    toggleImmersiveButton.classList.toggle("on", on);
+    toggleImmersiveButton.setAttribute("aria-pressed", on ? "true" : "false");
+  }
+  if (exitImmersiveButton) {
+    exitImmersiveButton.hidden = !on;
+  }
+  if (persist && currentLayoutMode === "mobile-landscape") {
+    uiPrefs["mobile-landscape"].immersive = Boolean(enabled);
+    saveUiPrefs();
+  }
+}
+
+function updateDisplayButtons() {
+  if (toggleFitButton) {
+    toggleFitButton.classList.toggle("on", fitWidthEnabled && !syncPtyEnabled && !readerMode);
+    toggleFitButton.setAttribute("aria-pressed", fitWidthEnabled ? "true" : "false");
+  }
+  if (toggleSyncPtyButton) {
+    toggleSyncPtyButton.classList.toggle("on", syncPtyEnabled);
+    toggleSyncPtyButton.setAttribute("aria-pressed", syncPtyEnabled ? "true" : "false");
+  }
+  if (fontLabel) {
+    const shownSize = term && term.options && term.options.fontSize ? term.options.fontSize : userFontSize;
+    fontLabel.textContent = `${Number(shownSize).toFixed(shownSize % 1 ? 1 : 0)}px`;
+  }
+}
+
+function updateTerminalFontSize(nextSize) {
+  const safe = clampFontSize(nextSize);
+  if (!term) {
+    updateDisplayButtons();
+    return false;
+  }
+  const prev = Number(term.options.fontSize) || 14;
+  if (Math.abs(prev - safe) < 0.24) {
+    updateDisplayButtons();
+    return false;
+  }
+  term.options.fontSize = safe;
+  updateDisplayButtons();
+  return true;
+}
+
+function computeSmartFitFontSize() {
+  if (!term || !screen || screen.clientWidth <= 0) return userFontSize;
+  const availWidth = Math.max(180, screen.clientWidth - 16);
+  const currentFont = Number(term.options.fontSize) || 14;
+  const liveCellWidth = cellWidthPx();
+  const aspectRatio = (liveCellWidth > 2 && currentFont > 4) ? (liveCellWidth / currentFont) : 0.6;
+  const buf = term.buffer && term.buffer.active;
+  const isAlt = Boolean(buf && buf.type === "alternate");
+  let targetCols = Math.max(20, term.cols || 80);
+  // 非全屏 TUI 且宿主机超宽（>140列）但实际输出较窄时，按有效内容列宽适配，避免右侧大片空白把字缩成蚂蚁。
+  if (!isAlt && targetCols > 140 && lastContentCols > 0 && lastContentCols < targetCols - 12) {
+    targetCols = Math.max(80, Math.min(targetCols, lastContentCols + 2));
+  }
+  let minFont = 7.5;
+  if (currentLayoutMode === "desktop") {
+    minFont = 9;
+  } else if (currentLayoutMode === "mobile-landscape") {
+    minFont = 8;
+  }
+  const maxFont = currentLayoutMode === "desktop" ? Math.max(14, userFontSize) : Math.max(13, userFontSize);
+  const raw = availWidth / (targetCols * aspectRatio);
+  const stepped = Math.floor(raw * 2) / 2;
+  return Math.max(minFont, Math.min(maxFont, stepped));
+}
+
+function applySmartFitIfNeeded() {
+  if (!term || readerMode) {
+    updateDisplayButtons();
+    return;
+  }
+  if (syncPtyEnabled || !fitWidthEnabled) {
+    if (updateTerminalFontSize(userFontSize)) {
+      syncStageWidth();
+      syncStageHeight();
+    }
+    return;
+  }
+  const nextFont = computeSmartFitFontSize();
+  if (updateTerminalFontSize(nextFont)) {
+    syncStageWidth();
+    syncStageHeight();
+  }
+}
+
+function computeViewportPtyGrid() {
+  if (!term || !screen || screen.clientWidth <= 0 || screen.clientHeight <= 0) return null;
+  const cw = cellWidthPx();
+  const ch = cellHeightPx();
+  if (!cw || !ch) return null;
+  const availW = Math.max(160, screen.clientWidth - 16);
+  const availH = Math.max(96, screen.clientHeight - 14);
+  const cols = Math.max(24, Math.min(400, Math.floor(availW / cw)));
+  const rows = Math.max(8, Math.min(200, Math.floor(availH / ch)));
+  return { cols, rows };
+}
+
+function sendPtyResizeSyncNow(force = false) {
+  if (syncPtyTimer) {
+    clearTimeout(syncPtyTimer);
+    syncPtyTimer = null;
+  }
+  if (!syncPtyEnabled || !term || !activeSocket || activeSocket.readyState !== WebSocket.OPEN) return;
+  if (readerMode) return;
+  updateTerminalFontSize(userFontSize);
+  const grid = computeViewportPtyGrid();
+  if (!grid) return;
+  if (!force && grid.cols === lastSyncedPtyCols && grid.rows === lastSyncedPtyRows && term.cols === grid.cols && term.rows === grid.rows) {
+    return;
+  }
+  lastSyncedPtyCols = grid.cols;
+  lastSyncedPtyRows = grid.rows;
+  try {
+    activeSocket.send(JSON.stringify({ type: "resize", cols: grid.cols, rows: grid.rows }));
+  } catch (_error) {}
+}
+
+function schedulePtyResizeSync(force = false) {
+  if (!syncPtyEnabled) return;
+  if (syncPtyTimer) clearTimeout(syncPtyTimer);
+  syncPtyTimer = setTimeout(() => {
+    syncPtyTimer = null;
+    sendPtyResizeSyncNow(force);
+  }, force ? 40 : 140);
+}
+
+function setSyncPtyMode(enabled, persist = true) {
+  const next = Boolean(enabled);
+  const changed = next !== syncPtyEnabled;
+  syncPtyEnabled = next;
+  if (persist) {
+    currentModePrefs().syncPty = next;
+    saveUiPrefs();
+  }
+  if (next) {
+    manualSizeOverride = false;
+    autoReaderSuspendedForAlt = false;
+    if (readerMode) {
+      setReaderMode(false, { userAction: true });
+    }
+    updateTerminalFontSize(userFontSize);
+    lastSyncedPtyCols = 0;
+    lastSyncedPtyRows = 0;
+    schedulePtyResizeSync(true);
+    if (changed) setStatus("已开启尺寸同步：终端列宽将贴合当前屏幕，断开后自动还原桌面尺寸");
+  } else {
+    if (syncPtyTimer) {
+      clearTimeout(syncPtyTimer);
+      syncPtyTimer = null;
+    }
+    lastSyncedPtyCols = 0;
+    lastSyncedPtyRows = 0;
+    if (activeSocket && activeSocket.readyState === WebSocket.OPEN) {
+      try {
+        activeSocket.send(JSON.stringify({ type: "release_resize" }));
+      } catch (_error) {}
+    }
+    applySmartFitIfNeeded();
+    if (changed) setStatus("已关闭尺寸同步，桌面端将恢复原始尺寸");
+  }
+  updateDisplayButtons();
+}
+
+function setFitWidthMode(enabled, persist = true) {
+  const next = Boolean(enabled);
+  fitWidthEnabled = next;
+  if (persist) {
+    currentModePrefs().fit = next;
+    saveUiPrefs();
+  }
+  if (next && readerMode) {
+    setReaderMode(false, { userAction: true });
+  }
+  if (next && syncPtyEnabled) {
+    setSyncPtyMode(false, persist);
+  }
+  applySmartFitIfNeeded();
+  updateDisplayButtons();
+  if (term && !readerMode && stickToBottom) revealCursor();
+}
+
+function setUserFontSize(nextSize, persist = true) {
+  userFontSize = clampFontSize(nextSize);
+  if (persist) {
+    currentModePrefs().fontSize = userFontSize;
+    saveUiPrefs();
+  }
+  if (readerText) {
+    readerText.style.fontSize = `${userFontSize}px`;
+  }
+  if (fitWidthEnabled && !syncPtyEnabled && !readerMode) {
+    fitWidthEnabled = false;
+    if (persist) {
+      currentModePrefs().fit = false;
+      saveUiPrefs();
+    }
+  }
+  if (updateTerminalFontSize(userFontSize)) {
+    syncStageWidth();
+    syncStageHeight();
+  }
+  if (syncPtyEnabled) {
+    schedulePtyResizeSync(true);
+  }
+  updateDisplayButtons();
+}
+
+function applyLayoutMode(nextMode, force = false) {
+  const mode = nextMode || detectLayoutMode();
+  const changed = mode !== currentLayoutMode;
+  if (!changed && !force) return;
+  currentLayoutMode = mode;
+  document.body.dataset.layout = mode;
+  if (mode === "desktop") {
+    setDrawer(false);
+    document.body.classList.remove("kbd-open");
+    applyImmersiveLandscape(false, false);
+    applySidebarCollapsed(uiPrefs.desktop.sidebarCollapsed, false);
+    applyDesktopDockOpen(uiPrefs.desktop.dockOpen, false);
+    setAuxMode("keys", false);
+  } else if (mode === "mobile-landscape") {
+    document.body.classList.remove("sidebar-collapsed");
+    document.body.classList.remove("kbd-open");
+    applyImmersiveLandscape(uiPrefs["mobile-landscape"].immersive, false);
+    applyLandscapeDockOpen(uiPrefs["mobile-landscape"].landscapeDockOpen, false);
+    setAuxMode(uiPrefs["mobile-landscape"].auxMode || "keys", false);
+  } else {
+    document.body.classList.remove("sidebar-collapsed");
+    applyImmersiveLandscape(false, false);
+    if (landscapeBar) landscapeBar.hidden = true;
+    if (touchDock) touchDock.hidden = false;
+    setAuxMode(uiPrefs["mobile-portrait"].auxMode || "keys", false);
+    updateFooterVisibility();
+  }
+
+  const prefs = currentModePrefs();
+  userFontSize = clampFontSize(prefs.fontSize);
+  if (readerText) {
+    readerText.style.fontSize = `${userFontSize}px`;
+  }
+  fitWidthEnabled = Boolean(prefs.fit);
+  const wantSyncPty = Boolean(prefs.syncPty);
+  if (wantSyncPty !== syncPtyEnabled) {
+    setSyncPtyMode(wantSyncPty, false);
+  } else if (wantSyncPty) {
+    schedulePtyResizeSync(true);
+  }
+
+  autoReaderSuspendedForAlt = false;
+  const wantReader = prefs.view === "reader" && !syncPtyEnabled;
+  if (wantReader !== readerMode) {
+    setReaderMode(wantReader, { userAction: false });
+  }
+  applySmartFitIfNeeded();
+  updateDisplayButtons();
 }
 
 
@@ -181,6 +659,10 @@ function abortActiveImageUpload(reason) {
 function closeActiveSocket() {
   abortActiveImageUpload("终端连接已切换或关闭");
   resetTerminalQueue();
+  if (syncPtyTimer) {
+    clearTimeout(syncPtyTimer);
+    syncPtyTimer = null;
+  }
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
@@ -271,7 +753,7 @@ function ensureTerminal() {
   term = new Terminal({
     cols,
     rows,
-    fontSize: 14,
+    fontSize: userFontSize,
     fontFamily: '"DejaVu Sans Mono", "Noto Sans Mono CJK SC", "Noto Sans Mono", monospace',
     cursorBlink: true,
     convertEol: false,
@@ -650,6 +1132,8 @@ function ensureTerminal() {
     sendPasteText(text);
   }, { capture: true });
   fitRows();
+  applySmartFitIfNeeded();
+  updateDisplayButtons();
   term.focus();
 }
 
@@ -714,7 +1198,15 @@ function syncStageWidth() {
     if (maxCols >= term.cols) break;
   }
   const paddedCols = Math.min(term.cols, maxCols + 3);
-  const contentWidth = Math.ceil(paddedCols * cw);
+  lastContentCols = paddedCols;
+  if (fitWidthEnabled && !syncPtyEnabled && !readerMode) {
+    const idealFont = computeSmartFitFontSize();
+    if (Math.abs((Number(term.options.fontSize) || 14) - idealFont) >= 0.5) {
+      updateTerminalFontSize(idealFont);
+    }
+  }
+  const activeCw = cellWidthPx();
+  const contentWidth = Math.ceil(paddedCols * activeCw);
   const finalWidth = Math.max(minWidth, contentWidth);
   screenStage.style.width = `${finalWidth}px`;
   if (!readerMode && screen.clientWidth > 0) {
@@ -816,6 +1308,7 @@ function schedulePostWriteLayout() {
   postWriteLayoutFrame = requestAnimationFrame(() => {
     postWriteLayoutFrame = 0;
     if (!term || document.hidden) return;
+    handleAlternateScreenAutoSwitch();
     scheduleStageWidthSync();
     syncStageHeight();
     if (readerMode) {
@@ -958,7 +1451,16 @@ function installTouchScroll() {
   let velocity = 0;
   let axis = null; // null | "x" | "y"
   let moved = false;
+  let pinchStartDist = 0;
+  let pinchStartFont = 14;
+  let pinchActive = false;
   const scrollState = { carryPx: 0 };
+
+  function touchDistance(t1, t2) {
+    const dx = t1.clientX - t2.clientX;
+    const dy = t1.clientY - t2.clientY;
+    return Math.hypot(dx, dy);
+  }
 
   function stopMomentum() {
     if (touchMomentumFrame) {
@@ -969,10 +1471,20 @@ function installTouchScroll() {
 
   screen.addEventListener("touchstart", (event) => {
     stopMomentum();
-    if (event.touches.length !== 1) {
+    if (event.touches.length === 2) {
+      pinchActive = true;
+      moved = true;
       axis = null;
+      pinchStartDist = Math.max(10, touchDistance(event.touches[0], event.touches[1]));
+      pinchStartFont = (term && term.options && term.options.fontSize) ? Number(term.options.fontSize) : userFontSize;
       return;
     }
+    if (event.touches.length !== 1) {
+      axis = null;
+      pinchActive = false;
+      return;
+    }
+    pinchActive = false;
     const touch = event.touches[0];
     startX = touch.clientX;
     startY = touch.clientY;
@@ -985,6 +1497,17 @@ function installTouchScroll() {
   }, { passive: true });
 
   screen.addEventListener("touchmove", (event) => {
+    if (pinchActive && event.touches.length === 2) {
+      event.preventDefault();
+      const dist = touchDistance(event.touches[0], event.touches[1]);
+      if (pinchStartDist > 0) {
+        const nextFont = clampFontSize(pinchStartFont * (dist / pinchStartDist));
+        if (Math.abs(nextFont - ((term && term.options && term.options.fontSize) || userFontSize)) >= 0.5) {
+          setUserFontSize(nextFont, true);
+        }
+      }
+      return;
+    }
     if (event.touches.length !== 1) return;
     const touch = event.touches[0];
     const totalDx = touch.clientX - startX;
@@ -1006,7 +1529,13 @@ function installTouchScroll() {
     scrollTerminalByPixels(stepDeltaY, scrollState);
   }, { passive: false });
 
-  screen.addEventListener("touchend", () => {
+  screen.addEventListener("touchend", (event) => {
+    if (pinchActive) {
+      if (event.touches.length < 2) {
+        pinchActive = false;
+      }
+      return;
+    }
     if (!moved) {
       // 纯轻点（非滑动）才聚焦弹起软键盘，且不把已经翻上去的历史画面弹回底部。
       term.focus();
@@ -1033,12 +1562,15 @@ function installTouchScroll() {
   screen.addEventListener("touchcancel", () => {
     stopMomentum();
     axis = null;
+    pinchActive = false;
   }, { passive: true });
 }
 
 function scrollScreenToCursor(buf) {
   const ch = cellHeightPx();
+  const cw = cellWidthPx();
   const cursorY = (buf && typeof buf.cursorY === "number") ? buf.cursorY : 0;
+  const cursorX = (buf && typeof buf.cursorX === "number") ? buf.cursorX : 0;
   const paddingTop = 6;
   const cursorTop = paddingTop + cursorY * ch;
   const cursorBottom = cursorTop + ch;
@@ -1052,6 +1584,24 @@ function scrollScreenToCursor(buf) {
     targetTop = cursorTop - ch;
   }
   screen.scrollTop = Math.max(0, Math.min(maxTop, Math.round(targetTop)));
+
+  // 横向内容超出可视宽时，温和跟随光标水平位置，避免打字超出屏幕右缘。
+  if (screen.scrollWidth > screen.clientWidth + 4) {
+    const cursorLeft = 6 + cursorX * cw;
+    const cursorRight = cursorLeft + cw * 2;
+    const viewLeft = screen.scrollLeft;
+    const viewRight = viewLeft + screen.clientWidth;
+    const maxLeft = Math.max(0, screen.scrollWidth - screen.clientWidth);
+    let targetLeft = viewLeft;
+    if (cursorRight > viewRight - 24) {
+      targetLeft = cursorRight + 32 - screen.clientWidth;
+    } else if (cursorLeft < viewLeft + 18) {
+      targetLeft = cursorLeft - 24;
+    }
+    if (targetLeft !== viewLeft) {
+      screen.scrollLeft = Math.max(0, Math.min(maxLeft, Math.round(targetLeft)));
+    }
+  }
 }
 
 function alignScreenToLivePosition() {
@@ -1132,17 +1682,235 @@ function extractTerminalText() {
   return lines.join("\n");
 }
 
-function renderReaderNow() {
+const ANSI_256_PALETTE = (() => {
+  const base16 = [
+    "#181b22", "#e06c75", "#98c379", "#e5c07b",
+    "#61afef", "#c678dd", "#56b6c2", "#dcdfe4",
+    "#5c6370", "#f48771", "#b5e890", "#f3d48f",
+    "#82c4ff", "#df9bf5", "#76d6e1", "#ffffff",
+  ];
+  const palette = base16.slice();
+  const steps = [0, 95, 135, 175, 215, 255];
+  for (let r = 0; r < 6; r += 1) {
+    for (let g = 0; g < 6; g += 1) {
+      for (let b = 0; b < 6; b += 1) {
+        palette.push(`rgb(${steps[r]},${steps[g]},${steps[b]})`);
+      }
+    }
+  }
+  for (let i = 0; i < 24; i += 1) {
+    const v = 8 + i * 10;
+    palette.push(`rgb(${v},${v},${v})`);
+  }
+  return palette;
+})();
+
+const READER_MAX_RENDER_LINES = 1200;
+
+function cellColorCss(isDefault, isRgb, isPalette, value) {
+  if (isDefault) return null;
+  if (isRgb) {
+    const hex = (value >>> 0).toString(16).padStart(6, "0").slice(-6);
+    return `#${hex}`;
+  }
+  if (isPalette) {
+    return ANSI_256_PALETTE[value & 255] || null;
+  }
+  return null;
+}
+
+function cellStyleInfo(cell) {
+  if (!cell || (typeof cell.isAttributeDefault === "function" && cell.isAttributeDefault())) {
+    return { key: "", fg: null, bg: null, bold: false, dim: false, italic: false, underline: false };
+  }
+  const inverse = typeof cell.isInverse === "function" && Boolean(cell.isInverse());
+  let fg = cellColorCss(
+    typeof cell.isFgDefault === "function" ? cell.isFgDefault() : true,
+    typeof cell.isFgRGB === "function" ? cell.isFgRGB() : false,
+    typeof cell.isFgPalette === "function" ? cell.isFgPalette() : false,
+    typeof cell.getFgColor === "function" ? cell.getFgColor() : 0,
+  );
+  let bg = cellColorCss(
+    typeof cell.isBgDefault === "function" ? cell.isBgDefault() : true,
+    typeof cell.isBgRGB === "function" ? cell.isBgRGB() : false,
+    typeof cell.isBgPalette === "function" ? cell.isBgPalette() : false,
+    typeof cell.getBgColor === "function" ? cell.getBgColor() : 0,
+  );
+  if (inverse) {
+    const nextFg = bg || "#0c0e13";
+    const nextBg = fg || "#ebe6dc";
+    fg = nextFg;
+    bg = nextBg;
+  }
+  const bold = typeof cell.isBold === "function" && Boolean(cell.isBold());
+  const dim = typeof cell.isDim === "function" && Boolean(cell.isDim());
+  const italic = typeof cell.isItalic === "function" && Boolean(cell.isItalic());
+  const underline = typeof cell.getUnderlineStyle === "function" && cell.getUnderlineStyle() > 0;
+  if (!fg && !bg && !bold && !dim && !italic && !underline) {
+    return { key: "", fg: null, bg: null, bold: false, dim: false, italic: false, underline: false };
+  }
+  const key = `${fg || ""}|${bg || ""}|${bold ? 1 : 0}${dim ? 1 : 0}${italic ? 1 : 0}${underline ? 1 : 0}`;
+  return { key, fg, bg, bold, dim, italic, underline };
+}
+
+function updateReaderAltBanner() {
+  if (!readerAltBanner) return;
+  const isAlt = Boolean(term && term.buffer && term.buffer.active && term.buffer.active.type === "alternate");
+  readerAltBanner.hidden = !readerMode || !isAlt;
+}
+
+function handleAlternateScreenAutoSwitch() {
+  if (!term || !term.buffer || !term.buffer.active) return;
+  const isAlt = term.buffer.active.type === "alternate";
+  const prefs = currentModePrefs();
+  if (isAlt) {
+    // 手机竖屏默认自动进入流式视图；遇到 vim/htop/tmux 等全屏 TUI 时自动让位给真终端，退出后自动恢复。
+    if (readerMode && !prefs.userPinnedView) {
+      autoReaderSuspendedForAlt = true;
+      setReaderMode(false, { userAction: false });
+      if (!syncPtyEnabled) {
+        applySmartFitIfNeeded();
+      }
+      return;
+    }
+  } else if (autoReaderSuspendedForAlt) {
+    autoReaderSuspendedForAlt = false;
+    if (!readerMode && !syncPtyEnabled && prefs.view === "reader" && !prefs.userPinnedView) {
+      setReaderMode(true, { userAction: false });
+      return;
+    }
+  }
+  updateReaderAltBanner();
+}
+
+function buildColoredReaderFragment() {
+  const frag = document.createDocumentFragment();
+  if (!term || !term.buffer || !term.buffer.active) {
+    const fallback = lastSnapshotText || "（当前暂无可见输出）";
+    const div = document.createElement("div");
+    div.className = "rd-line";
+    div.textContent = fallback;
+    frag.appendChild(div);
+    return { frag, lineCount: fallback ? fallback.split("\n").length : 0, sig: `txt:${fallback.length}:${fallback.slice(-48)}` };
+  }
+  const buf = term.buffer.active;
+  const totalBufLines = buf.length;
+  const startIdx = Math.max(0, totalBufLines - READER_MAX_RENDER_LINES);
+  const reusableCell = buf.getNullCell ? buf.getNullCell() : null;
+  const logicalLines = [];
+
+  for (let idx = startIdx; idx < totalBufLines; idx += 1) {
+    const line = buf.getLine(idx);
+    if (!line) continue;
+    const isWrapped = Boolean(line.isWrapped) && logicalLines.length > 0;
+    const entry = isWrapped ? logicalLines[logicalLines.length - 1] : { runs: [], plain: "" };
+    if (!isWrapped) logicalLines.push(entry);
+
+    let lastCol = -1;
+    for (let col = term.cols - 1; col >= 0; col -= 1) {
+      const cell = reusableCell ? line.getCell(col, reusableCell) : line.getCell(col);
+      if (isCellVisible(cell)) {
+        lastCol = col;
+        break;
+      }
+    }
+    if (lastCol < 0) continue;
+
+    let activeKey = null;
+    let activeStyle = null;
+    let activeText = "";
+    const flushRun = () => {
+      if (!activeText) return;
+      const lastRun = entry.runs.length > 0 ? entry.runs[entry.runs.length - 1] : null;
+      if (lastRun && lastRun.style.key === activeStyle.key) {
+        lastRun.text += activeText;
+      } else {
+        entry.runs.push({ style: activeStyle, text: activeText });
+      }
+      entry.plain += activeText;
+      activeText = "";
+    };
+
+    for (let col = 0; col <= lastCol; col += 1) {
+      const cell = reusableCell ? line.getCell(col, reusableCell) : line.getCell(col);
+      if (!cell || cell.getWidth() === 0) continue;
+      const ch = cell.getChars() || " ";
+      const style = cellStyleInfo(cell);
+      if (activeKey === null || style.key !== activeKey) {
+        flushRun();
+        activeKey = style.key;
+        activeStyle = style;
+      }
+      activeText += ch;
+    }
+    flushRun();
+  }
+
+  while (logicalLines.length > 0 && logicalLines[logicalLines.length - 1].runs.length === 0) {
+    logicalLines.pop();
+  }
+
+  if (logicalLines.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "rd-line";
+    empty.textContent = "（当前暂无可见输出）";
+    frag.appendChild(empty);
+    return { frag, lineCount: 0, sig: "empty" };
+  }
+
+  let tailSample = "";
+  const sampleStart = Math.max(0, logicalLines.length - 6);
+  for (let i = sampleStart; i < logicalLines.length; i += 1) {
+    tailSample += `${logicalLines[i].plain}\n`;
+  }
+  const sig = `${buf.type}:${totalBufLines}:${logicalLines.length}:${buf.cursorX}:${buf.cursorY}:${tailSample}`;
+
+  for (const entry of logicalLines) {
+    const lineEl = document.createElement("div");
+    lineEl.className = "rd-line";
+    if (entry.runs.length === 0) {
+      lineEl.appendChild(document.createElement("br"));
+    } else {
+      for (const run of entry.runs) {
+        if (!run.style.key) {
+          lineEl.appendChild(document.createTextNode(run.text));
+        } else {
+          const span = document.createElement("span");
+          if (run.style.fg) span.style.color = run.style.fg;
+          if (run.style.bg) span.style.backgroundColor = run.style.bg;
+          if (run.style.bold) span.style.fontWeight = "600";
+          if (run.style.dim) span.style.opacity = "0.72";
+          if (run.style.italic) span.style.fontStyle = "italic";
+          if (run.style.underline) span.style.textDecoration = "underline";
+          span.textContent = run.text;
+          lineEl.appendChild(span);
+        }
+      }
+    }
+    frag.appendChild(lineEl);
+  }
+  return { frag, lineCount: logicalLines.length, sig };
+}
+
+function renderReaderNow(force = false) {
   if (!readerMode || !readerText) return;
-  const text = extractTerminalText();
+  updateReaderAltBanner();
+  // 用户正在长按选词复制时暂缓重写 DOM，避免选区被打断。
+  if (!force) {
+    const sel = window.getSelection ? window.getSelection() : null;
+    if (sel && !sel.isCollapsed && sel.anchorNode && readerText.contains(sel.anchorNode)) {
+      return;
+    }
+  }
   const prevTop = readerText.scrollTop;
   const wasAtBottom = stickToBottom;
-  if (readerText.textContent !== text) {
-    readerText.textContent = text || "（当前暂无可见输出）";
+  const { frag, lineCount, sig } = buildColoredReaderFragment();
+  if (force || sig !== lastReaderSignature) {
+    lastReaderSignature = sig;
+    readerText.replaceChildren(frag);
   }
-  const lineCount = text ? text.split("\n").length : 0;
   if (readerInfo) {
-    readerInfo.textContent = `竖屏阅读 · ${lineCount} 行（可长按选中复制）`;
+    readerInfo.textContent = `彩色流式 · ${lineCount} 行（自动换行，可长按复制）`;
   }
   if (wasAtBottom) {
     readerText.scrollTop = readerText.scrollHeight;
@@ -1158,31 +1926,51 @@ function scheduleReaderUpdate() {
   readerTimer = setTimeout(() => {
     readerTimer = null;
     renderReaderNow();
-  }, 220);
+  }, 180);
 }
 
-function setReaderMode(enabled) {
+function setReaderMode(enabled, options = {}) {
+  const userAction = options.userAction !== false;
   readerMode = Boolean(enabled);
+  if (userAction) {
+    autoReaderSuspendedForAlt = false;
+    const prefs = currentModePrefs();
+    prefs.view = readerMode ? "reader" : "terminal";
+    prefs.userPinnedView = true;
+    saveUiPrefs();
+  }
   if (screen) screen.hidden = readerMode;
   if (readerView) readerView.hidden = !readerMode;
   if (toggleReaderButton) {
     toggleReaderButton.classList.toggle("on", readerMode);
     toggleReaderButton.setAttribute("aria-pressed", readerMode ? "true" : "false");
-    toggleReaderButton.textContent = readerMode ? "终端" : "阅读";
+    toggleReaderButton.textContent = readerMode ? "终端" : "流式";
   }
   if (readerMode) {
+    if (syncPtyEnabled && userAction) {
+      setSyncPtyMode(false, true);
+    }
     stickToBottom = true;
-    renderReaderNow();
+    lastReaderSignature = "";
+    renderReaderNow(true);
   } else {
     if (readerTimer) {
       clearTimeout(readerTimer);
       readerTimer = null;
     }
+    updateReaderAltBanner();
     if (term) {
+      applySmartFitIfNeeded();
+      syncStageWidth();
+      syncStageHeight();
+      if (syncPtyEnabled) {
+        schedulePtyResizeSync(true);
+      }
       if (stickToBottom) revealCursor();
       else syncStickToBottom();
     }
   }
+  updateDisplayButtons();
 }
 
 function autoResizePrompt() {
@@ -1255,19 +2043,40 @@ async function copyTextToClipboard(text) {
 function pinVisibleArea() {
   const app = document.querySelector("#app");
   if (!app) return;
-  const narrow = drawerQuery.matches || window.matchMedia("(pointer: coarse)").matches;
-  if (!narrow || app.style.display === "none") {
+  const nextMode = detectLayoutMode();
+  if (nextMode !== currentLayoutMode) {
+    baselineViewportHeight = Math.max(window.innerHeight || 0, window.visualViewport ? window.visualViewport.height : 0);
+    applyLayoutMode(nextMode);
+  }
+  const mobile = isMobileLayout();
+  if (!mobile || app.style.display === "none") {
     app.style.position = "";
     app.style.top = "";
     app.style.left = "";
     app.style.right = "";
     app.style.height = "";
     app.style.width = "";
+    document.body.classList.remove("kbd-open");
+    if (term) {
+      applySmartFitIfNeeded();
+      if (!remoteSizeSynced && !manualSizeOverride) fitRows();
+      syncStageWidth();
+      syncStageHeight();
+      if (syncPtyEnabled) schedulePtyResizeSync(false);
+    }
     return;
   }
   const viewport = window.visualViewport;
   const height = viewport ? viewport.height : window.innerHeight;
   const offset = viewport ? viewport.offsetTop : 0;
+  if (height > baselineViewportHeight) {
+    baselineViewportHeight = height;
+  }
+  const kbdLikelyOpen = currentLayoutMode === "mobile-portrait"
+    && baselineViewportHeight > 480
+    && (baselineViewportHeight - height) > 140;
+  document.body.classList.toggle("kbd-open", kbdLikelyOpen);
+
   app.style.position = "fixed";
   app.style.left = "0";
   app.style.right = "0";
@@ -1276,9 +2085,11 @@ function pinVisibleArea() {
   app.style.height = `${Math.max(120, Math.round(height))}px`;
   if (window.scrollX || window.scrollY) window.scrollTo(0, 0);
   if (term) {
+    applySmartFitIfNeeded();
     if (!remoteSizeSynced && !manualSizeOverride) fitRows();
     syncStageWidth();
     syncStageHeight();
+    if (syncPtyEnabled) schedulePtyResizeSync(false);
     if (stickToBottom) revealCursor();
     else syncStickToBottom();
   }
@@ -1295,6 +2106,7 @@ function applyRemoteSize(cols, rows) {
   }
   document.querySelector("#cols").value = String(safeCols);
   document.querySelector("#rows").value = String(safeRows);
+  applySmartFitIfNeeded();
   syncStageWidth();
   syncStageHeight();
 }
@@ -1563,10 +2375,15 @@ async function drainTerminalPump(gen) {
       if (pendingSnapshot) continue;
       syncStageWidth();
       syncStageHeight();
-      if (readerMode) renderReaderNow();
+      handleAlternateScreenAutoSwitch();
+      if (syncPtyEnabled && !readerMode) {
+        schedulePtyResizeSync(true);
+      }
+      if (readerMode) renderReaderNow(true);
       else if (stickToBottom) revealCursor();
       else syncStickToBottom();
-      setStatus(`已连接 ${currentTab.slice(0, 8)} · ${term.cols}×${term.rows} · 实时推送`);
+      const syncTag = syncPtyEnabled ? " · 同步尺寸" : "";
+      setStatus(`已连接 ${currentTab.slice(0, 8)} · ${term.cols}×${term.rows}${syncTag}`);
       continue;
     }
 
@@ -1576,7 +2393,8 @@ async function drainTerminalPump(gen) {
       applyRemoteSize(nextSize.cols, nextSize.rows);
       if (!readerMode && stickToBottom) revealCursor();
       else syncStickToBottom();
-      setStatus(`已连接 ${currentTab.slice(0, 8)} · ${term.cols}×${term.rows} · 实时推送`);
+      const syncTag = syncPtyEnabled ? " · 同步尺寸" : "";
+      setStatus(`已连接 ${currentTab.slice(0, 8)} · ${term.cols}×${term.rows}${syncTag}`);
       continue;
     }
 
@@ -1612,6 +2430,11 @@ async function selectPane(tabId, paneId) {
   closeActiveSocket();
   remoteSizeSynced = false;
   manualSizeOverride = false;
+  lastSyncedPtyCols = 0;
+  lastSyncedPtyRows = 0;
+  lastContentCols = 0;
+  lastReaderSignature = "";
+  autoReaderSuspendedForAlt = false;
   remoteBracketedPaste = false;
   remoteCursorVisible = true;
   remoteAppCursor = false;
@@ -1620,7 +2443,7 @@ async function selectPane(tabId, paneId) {
   updateJumpBottomButton();
   ensureTerminal();
   highlight();
-  if (drawerQuery.matches) setDrawer(false);
+  if (isMobileLayout()) setDrawer(false);
   setStatus("正在连接终端…");
   await inFlightWrite;
   if (gen !== generation) return;
@@ -1692,6 +2515,13 @@ function connectWebSocket(gen, attempt) {
     }
     if (msg.type === "resize") {
       enqueueResize(gen, msg.cols, msg.rows);
+      return;
+    }
+    if (msg.type === "resize_ack") {
+      if (msg.synced && msg.cols && msg.rows) {
+        enqueueResize(gen, msg.cols, msg.rows);
+      }
+      updateDisplayButtons();
       return;
     }
     if (msg.type === "image_ack") {
@@ -2167,7 +2997,7 @@ function findEditableTarget() {
   if (active.disabled || active.readOnly) return null;
   // 排除已隐藏或位于收起抽屉中的输入框，避免符号误注入不可见控件。
   if (active.offsetParent === null) return null;
-  if (drawerQuery.matches && !document.body.classList.contains("drawer-open") && active.closest("#drawer")) {
+  if (isMobileLayout() && !document.body.classList.contains("drawer-open") && active.closest("#drawer")) {
     return null;
   }
   if (active.tagName === "TEXTAREA") return active;
@@ -2521,10 +3351,152 @@ document.querySelector("#open-drawer").addEventListener("click", () => {
 });
 document.querySelector("#close-drawer").addEventListener("click", () => setDrawer(false));
 document.querySelector("#drawer-backdrop").addEventListener("click", () => setDrawer(false));
-drawerQuery.addEventListener("change", () => setDrawer(false));
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && document.body.classList.contains("drawer-open")) setDrawer(false);
+  // 桌面端支持 Ctrl + +/-/0 快捷调字号。
+  if (event.ctrlKey && !event.altKey && !event.metaKey && !findEditableTarget()) {
+    if (event.key === "=" || event.key === "+") {
+      event.preventDefault();
+      setUserFontSize(((term && term.options && term.options.fontSize) || userFontSize) + 1, true);
+    } else if (event.key === "-") {
+      event.preventDefault();
+      setUserFontSize(((term && term.options && term.options.fontSize) || userFontSize) - 1, true);
+    } else if (event.key === "0") {
+      event.preventDefault();
+      const def = (DEFAULT_UI_PREFS[currentLayoutMode] && DEFAULT_UI_PREFS[currentLayoutMode].fontSize) || 14;
+      setUserFontSize(def, true);
+    }
+  }
 });
+
+if (toggleSidebarButton) {
+  toggleSidebarButton.addEventListener("click", () => {
+    applySidebarCollapsed(!document.body.classList.contains("sidebar-collapsed"), true);
+    requestAnimationFrame(pinVisibleArea);
+  });
+}
+
+if (toggleFitButton) {
+  toggleFitButton.addEventListener("click", () => {
+    setFitWidthMode(!fitWidthEnabled, true);
+  });
+}
+
+if (toggleSyncPtyButton) {
+  toggleSyncPtyButton.addEventListener("click", () => {
+    setSyncPtyMode(!syncPtyEnabled, true);
+  });
+}
+
+if (toggleDockButton) {
+  toggleDockButton.addEventListener("click", () => {
+    applyDesktopDockOpen(touchDock ? touchDock.hidden : true, true);
+    requestAnimationFrame(pinVisibleArea);
+  });
+}
+
+if (toggleImmersiveButton) {
+  toggleImmersiveButton.addEventListener("click", () => {
+    applyImmersiveLandscape(!document.body.classList.contains("immersive-landscape"), true);
+    requestAnimationFrame(pinVisibleArea);
+  });
+}
+
+if (exitImmersiveButton) {
+  exitImmersiveButton.addEventListener("click", () => {
+    applyImmersiveLandscape(false, true);
+    requestAnimationFrame(pinVisibleArea);
+  });
+}
+
+if (expandLandscapeDockButton) {
+  expandLandscapeDockButton.addEventListener("click", () => {
+    applyLandscapeDockOpen(true, true);
+    requestAnimationFrame(() => {
+      pinVisibleArea();
+      if (promptInput) promptInput.focus();
+    });
+  });
+}
+
+if (collapseLandscapeDockButton) {
+  collapseLandscapeDockButton.addEventListener("click", () => {
+    applyLandscapeDockOpen(false, true);
+    if (promptInput && document.activeElement === promptInput) promptInput.blur();
+    requestAnimationFrame(pinVisibleArea);
+  });
+}
+
+if (auxModeSwitch) {
+  auxModeSwitch.addEventListener("click", () => {
+    const isSymbols = symbolsBar && !symbolsBar.hidden;
+    setAuxMode(isSymbols ? "keys" : "symbols", true);
+  });
+}
+
+if (readerToTermButton) {
+  readerToTermButton.addEventListener("click", () => {
+    setReaderMode(false, { userAction: true });
+  });
+}
+
+if (fontDecButton) {
+  fontDecButton.addEventListener("click", () => {
+    const cur = (term && term.options && term.options.fontSize) || userFontSize;
+    setUserFontSize(cur - 1, true);
+  });
+}
+if (fontIncButton) {
+  fontIncButton.addEventListener("click", () => {
+    const cur = (term && term.options && term.options.fontSize) || userFontSize;
+    setUserFontSize(cur + 1, true);
+  });
+}
+if (fontResetButton) {
+  fontResetButton.addEventListener("click", () => {
+    const def = (DEFAULT_UI_PREFS[currentLayoutMode] && DEFAULT_UI_PREFS[currentLayoutMode].fontSize) || 14;
+    setUserFontSize(def, true);
+  });
+}
+
+if (landscapeQuick) {
+  for (const [label, data] of LANDSCAPE_QUICK_KEYS) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.tabIndex = -1;
+    btn.textContent = label;
+    let lastTouchAt = 0;
+    const fire = () => {
+      clearTerminalInputBuffer();
+      enqueue(data);
+      revealCursor();
+    };
+    btn.addEventListener("touchstart", (event) => {
+      event.preventDefault();
+      lastTouchAt = performance.now();
+      btn.classList.add("pressed");
+      fire();
+    }, { passive: false });
+    btn.addEventListener("touchend", (event) => {
+      event.preventDefault();
+      btn.classList.remove("pressed");
+    }, { passive: false });
+    btn.addEventListener("touchcancel", () => btn.classList.remove("pressed"), { passive: true });
+    btn.addEventListener("mousedown", (event) => {
+      event.preventDefault();
+      if (performance.now() - lastTouchAt < 500) return;
+      btn.classList.add("pressed");
+      fire();
+    });
+    btn.addEventListener("mouseup", () => btn.classList.remove("pressed"));
+    btn.addEventListener("mouseleave", () => btn.classList.remove("pressed"));
+    btn.addEventListener("click", (event) => {
+      if (event.detail !== 0 || performance.now() - lastTouchAt < 500) return;
+      fire();
+    });
+    landscapeQuick.appendChild(btn);
+  }
+}
 
 document.querySelector("#ssh-cancel").addEventListener("click", () => {
   document.querySelector("#ssh-form").hidden = true;
@@ -2570,9 +3542,15 @@ document.querySelector("#close-current").addEventListener("click", () => {
 document.querySelector("#resize").addEventListener("click", () => {
   ensureTerminal();
   manualSizeOverride = true;
-  const cols = Number(document.querySelector("#cols").value) || 200;
-  const rows = Number(document.querySelector("#rows").value) || 50;
+  const cols = Math.max(20, Math.min(400, Number(document.querySelector("#cols").value) || 200));
+  const rows = Math.max(5, Math.min(200, Number(document.querySelector("#rows").value) || 50));
   term.resize(cols, rows);
+  if (syncPtyEnabled && activeSocket && activeSocket.readyState === WebSocket.OPEN) {
+    lastSyncedPtyCols = cols;
+    lastSyncedPtyRows = rows;
+    activeSocket.send(JSON.stringify({ type: "resize", cols, rows }));
+  }
+  applySmartFitIfNeeded();
   syncStageWidth();
   syncStageHeight();
   if (!readerMode && stickToBottom) revealCursor();
@@ -2580,6 +3558,10 @@ document.querySelector("#resize").addEventListener("click", () => {
 });
 
 window.addEventListener("resize", pinVisibleArea);
+window.addEventListener("orientationchange", () => {
+  setTimeout(pinVisibleArea, 80);
+  setTimeout(pinVisibleArea, 260);
+});
 if (window.visualViewport) {
   window.visualViewport.addEventListener("resize", pinVisibleArea);
   window.visualViewport.addEventListener("scroll", pinVisibleArea);
@@ -2593,7 +3575,7 @@ if (jumpBottom) {
 
 if (toggleReaderButton) {
   toggleReaderButton.addEventListener("click", () => {
-    setReaderMode(!readerMode);
+    setReaderMode(!readerMode, { userAction: true });
   });
 }
 
@@ -2602,10 +3584,11 @@ if (toggleToolsButton && toolsBar) {
     toolsBar.hidden = !open;
     toggleToolsButton.classList.toggle("on", open);
     toggleToolsButton.setAttribute("aria-expanded", open ? "true" : "false");
+    updateFooterVisibility();
     pinVisibleArea();
   };
-  // 桌面大屏默认展开尺寸工具，手机小屏默认收起省空间。
-  setToolsOpen(!drawerQuery.matches);
+  // 桌面与手机默认均收起尺寸工具栏，按需点击“尺寸”展开，最大化终端视野。
+  setToolsOpen(false);
   toggleToolsButton.addEventListener("click", () => {
     setToolsOpen(toolsBar.hidden);
   });
@@ -2636,7 +3619,7 @@ if (readerRefreshButton) {
     if (activeSocket && activeSocket.readyState === WebSocket.OPEN) {
       activeSocket.send(JSON.stringify({ type: "resync", history_lines: 800 }));
     } else {
-      renderReaderNow();
+      renderReaderNow(true);
     }
   });
 }
@@ -3095,6 +4078,22 @@ async function uploadSingleFile(file, labelPrefix, prependSpace = false) {
   }
 }
 
+function setUploadButtonsDisabled(disabled) {
+  if (promptImage) promptImage.disabled = disabled;
+  if (headerUploadButton) headerUploadButton.disabled = disabled;
+  if (landscapeUploadButton) landscapeUploadButton.disabled = disabled;
+}
+
+function triggerFilePicker() {
+  if (!currentTab) {
+    setStatus("请先选择一个终端标签页");
+    return;
+  }
+  if (!imageFileInput) return;
+  imageFileInput.value = "";
+  imageFileInput.click();
+}
+
 async function uploadFiles(rawFiles) {
   const list = Array.from(rawFiles || []).filter(Boolean);
   if (list.length === 0) return;
@@ -3107,7 +4106,7 @@ async function uploadFiles(rawFiles) {
     return;
   }
   uploadBatchRunning = true;
-  if (promptImage) promptImage.disabled = true;
+  setUploadButtonsDisabled(true);
   let uploadedCount = 0;
   let lastPath = "";
   try {
@@ -3125,26 +4124,21 @@ async function uploadFiles(rawFiles) {
     }
     if (!readerMode) {
       revealCursor();
-      if (!drawerQuery.matches && term) term.focus();
+      if (!isMobileLayout() && term) term.focus();
     }
   } catch (error) {
     const msg = error && error.message ? error.message : "未知错误";
     setStatus(uploadedCount > 0 ? `已传入 ${uploadedCount} 个，后续上传失败：${msg}` : `上传失败：${msg}`);
   } finally {
     uploadBatchRunning = false;
-    if (promptImage) promptImage.disabled = false;
+    setUploadButtonsDisabled(false);
   }
 }
 
 if (promptImage && imageFileInput) {
-  promptImage.addEventListener("click", () => {
-    if (!currentTab) {
-      setStatus("请先选择一个终端标签页");
-      return;
-    }
-    imageFileInput.value = "";
-    imageFileInput.click();
-  });
+  promptImage.addEventListener("click", triggerFilePicker);
+  if (headerUploadButton) headerUploadButton.addEventListener("click", triggerFilePicker);
+  if (landscapeUploadButton) landscapeUploadButton.addEventListener("click", triggerFilePicker);
   imageFileInput.addEventListener("change", () => {
     const files = imageFileInput.files ? Array.from(imageFileInput.files) : [];
     imageFileInput.value = "";
@@ -3406,6 +4400,11 @@ async function switchInstance(pid) {
   wsSupported = true;
   remoteSizeSynced = false;
   manualSizeOverride = false;
+  lastSyncedPtyCols = 0;
+  lastSyncedPtyRows = 0;
+  lastContentCols = 0;
+  lastReaderSignature = "";
+  autoReaderSuspendedForAlt = false;
   if (term) {
     term.reset();
     syncStageWidth();
@@ -3451,6 +4450,7 @@ async function enter() {
   const info = await api("/meta");
   loginView.style.display = "none";
   appView.style.display = "grid";
+  applyLayoutMode(detectLayoutMode(), true);
   renderInstances(info);
   await refreshTabs();
   await loadSaved();
@@ -3465,6 +4465,8 @@ async function enter() {
   }, 15000);
   pinVisibleArea();
 }
+
+applyLayoutMode(detectLayoutMode(), true);
 
 enter().catch(() => {
   loginView.style.display = "grid";

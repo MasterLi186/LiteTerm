@@ -3,7 +3,7 @@
 use std::{
     net::SocketAddr,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -1274,7 +1274,63 @@ enum WsClientMsg {
     ImageCancel {
         upload_id: String,
     },
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
+    ReleaseResize,
     Ping,
+}
+
+static NEXT_WS_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// 追踪当前 WebSocket 连接是否接管了远端 PTY 尺寸；无论连接正常结束还是被 abort，
+/// 释放守卫时都会自动通知主线程恢复桌面端面板尺寸。
+struct RemoteResizeGuard {
+    bridge: api::Bridge,
+    tab_id: String,
+    pane_id: String,
+    owner_id: u64,
+    active: bool,
+}
+
+impl RemoteResizeGuard {
+    fn new(bridge: api::Bridge, tab_id: String, pane_id: String, owner_id: u64) -> Self {
+        Self {
+            bridge,
+            tab_id,
+            pane_id,
+            owner_id,
+            active: false,
+        }
+    }
+
+    fn set_active(&mut self, active: bool) {
+        self.active = active;
+    }
+}
+
+impl Drop for RemoteResizeGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let bridge = self.bridge.clone();
+        let tab_id = self.tab_id.clone();
+        let pane_id = self.pane_id.clone();
+        let owner_id = self.owner_id;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = bridge
+                    .call(api::ApiOperation::ReleaseResize {
+                        tab_id,
+                        pane_id: Some(pane_id),
+                        owner_id,
+                    })
+                    .await;
+            });
+        }
+    }
 }
 
 enum PendingWsUploadMode {
@@ -1634,6 +1690,13 @@ async fn run_terminal_ws_core(
     let mut dirty_while_hidden = false;
     let mut pending_image: Option<PendingWsImageUpload> = None;
     let image_commit_in_flight = Arc::new(AtomicBool::new(false));
+    let ws_owner_id = NEXT_WS_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
+    let mut resize_guard = RemoteResizeGuard::new(
+        state.bridge.clone(),
+        tab_id.clone(),
+        pane_id.clone(),
+        ws_owner_id,
+    );
 
     let (mut current_stream_id, mut last_sent_cursor) = match build_ws_snapshot_payload(
         &state.outputs,
@@ -2418,6 +2481,67 @@ async fn run_terminal_ws_core(
                         {
                             pending_image = None;
                         }
+                    }
+                    WsClientMsg::Resize { cols, rows } => {
+                        // 在 await 之前先激活守卫：若主线程已写入覆写表而此时 WS 被 abort，
+                        // Drop 仍会发送幂等的 ReleaseResize，避免桌面端永久卡在远端窄尺寸。
+                        let was_active = resize_guard.active;
+                        resize_guard.set_active(true);
+                        match state
+                            .bridge
+                            .call(api::ApiOperation::Resize {
+                                tab_id: tab_id.clone(),
+                                pane_id: Some(pane_id.clone()),
+                                owner_id: ws_owner_id,
+                                cols,
+                                rows,
+                            })
+                            .await
+                        {
+                            Ok(api::ApiReply::Resized { cols, rows }) => {
+                                let _ = out_tx.try_send(
+                                    serde_json::json!({
+                                        "type": "resize_ack",
+                                        "synced": true,
+                                        "cols": cols,
+                                        "rows": rows,
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                if !was_active {
+                                    resize_guard.set_active(false);
+                                }
+                                let _ = out_tx.try_send(
+                                    serde_json::json!({
+                                        "type": "error",
+                                        "code": error.code(),
+                                        "error": error.message(),
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                        }
+                    }
+                    WsClientMsg::ReleaseResize => {
+                        resize_guard.set_active(false);
+                        let _ = state
+                            .bridge
+                            .call(api::ApiOperation::ReleaseResize {
+                                tab_id: tab_id.clone(),
+                                pane_id: Some(pane_id.clone()),
+                                owner_id: ws_owner_id,
+                            })
+                            .await;
+                        let _ = out_tx.try_send(
+                            serde_json::json!({
+                                "type": "resize_ack",
+                                "synced": false,
+                            })
+                            .to_string(),
+                        );
                     }
                     WsClientMsg::Ping => {
                         if matches!(

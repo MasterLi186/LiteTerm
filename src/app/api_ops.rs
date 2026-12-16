@@ -203,6 +203,8 @@ pub(crate) fn clear_api_tab_credential_scope(ephemeral_tabs: &mut HashSet<String
 
 impl App {
     pub(super) fn end_api_pane_stream(&mut self, pane_id: &str) {
+        self.remote_resize_overrides.remove(pane_id);
+        self.last_desktop_pane_sizes.remove(pane_id);
         if let Some((tab_id, stream_id)) = self.api_streams.remove(pane_id) {
             let _ = self.api_outputs.end_stream(&tab_id, pane_id, stream_id);
         }
@@ -586,6 +588,75 @@ impl App {
                         return true;
                     }
                 }
+            }
+            api::ApiOperation::Resize {
+                tab_id,
+                pane_id,
+                owner_id,
+                cols,
+                rows,
+            } => {
+                let cols = cols.clamp(20, 400);
+                let rows = rows.clamp(5, 200);
+                self.resolve_api_pane(&tab_id, pane_id.as_deref())
+                    .and_then(|resolved_pane_id| {
+                        if response.is_expired() {
+                            return Err(api::ApiError::timeout());
+                        }
+                        let index = self
+                            .tab_manager
+                            .find_by_id(&tab_id)
+                            .ok_or_else(|| api::ApiError::not_found("标签不存在"))?;
+                        let tab = &self.tab_manager.tabs[index];
+                        if !tab.tab_type.is_terminal() {
+                            return Err(api::ApiError::not_found("标签没有终端面板"));
+                        }
+                        let pane = tab
+                            .pane(&resolved_pane_id)
+                            .ok_or_else(|| api::ApiError::not_found("终端面板不存在"))?;
+                        if !matches!(pane.status, tab_manager::PaneStatus::Connected) {
+                            return Err(api::ApiError::not_found("终端尚未就绪"));
+                        }
+                        self.remote_resize_overrides
+                            .insert(resolved_pane_id.clone(), (owner_id, cols, rows));
+                        pane.terminal
+                            .lock()
+                            .map_err(|_| api_internal("终端状态不可用"))?
+                            .resize(cols, rows);
+                        Ok(api::ApiReply::Resized { cols, rows })
+                    })
+            }
+            api::ApiOperation::ReleaseResize {
+                tab_id,
+                pane_id,
+                owner_id,
+            } => {
+                if let Ok(resolved_pane_id) = self.resolve_api_pane(&tab_id, pane_id.as_deref()) {
+                    if self
+                        .remote_resize_overrides
+                        .get(&resolved_pane_id)
+                        .is_some_and(|&(owner, _, _)| owner == owner_id)
+                    {
+                        self.remote_resize_overrides.remove(&resolved_pane_id);
+                        let (restore_cols, restore_rows) = self
+                            .last_desktop_pane_sizes
+                            .get(&resolved_pane_id)
+                            .copied()
+                            .unwrap_or_else(|| self.grid_size());
+                        if let Some(index) = self.tab_manager.find_by_id(&tab_id) {
+                            if let Some(pane) = self.tab_manager.tabs[index].pane(&resolved_pane_id)
+                            {
+                                if let Ok(mut terminal) = pane.terminal.lock() {
+                                    terminal.resize(restore_cols.max(1), restore_rows.max(1));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    self.remote_resize_overrides
+                        .retain(|_, &mut (owner, _, _)| owner != owner_id);
+                }
+                Ok(api::ApiReply::ResizeReleased)
             }
             api::ApiOperation::Close { tab_id, pane_id } => {
                 let validation = self.resolve_api_pane(&tab_id, pane_id.as_deref());

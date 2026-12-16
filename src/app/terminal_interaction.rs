@@ -212,9 +212,17 @@ impl App {
                 };
                 let physical =
                     logical_to_physical_pane_content_rect(viewport.rect, pixels_per_point);
-                let cols = (physical.width.max(0.0) / cell_width).floor() as u16;
-                let rows =
-                    ((physical.height.max(0.0) / cell_height).floor() as u16).saturating_sub(1);
+                let desktop_cols = ((physical.width.max(0.0) / cell_width).floor() as u16).max(1);
+                let desktop_rows = (((physical.height.max(0.0) / cell_height).floor() as u16)
+                    .saturating_sub(1))
+                .max(1);
+                self.last_desktop_pane_sizes
+                    .insert(viewport.pane_id.clone(), (desktop_cols, desktop_rows));
+                let (cols, rows) = self
+                    .remote_resize_overrides
+                    .get(&viewport.pane_id)
+                    .map(|&(_, c, r)| (c, r))
+                    .unwrap_or((desktop_cols, desktop_rows));
                 pane.terminal
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)

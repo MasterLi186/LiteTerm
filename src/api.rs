@@ -172,6 +172,18 @@ pub enum ApiOperation {
         filename: Option<String>,
         bytes: Vec<u8>,
     },
+    Resize {
+        tab_id: String,
+        pane_id: Option<String>,
+        owner_id: u64,
+        cols: u16,
+        rows: u16,
+    },
+    ReleaseResize {
+        tab_id: String,
+        pane_id: Option<String>,
+        owner_id: u64,
+    },
     Close {
         tab_id: String,
         pane_id: Option<String>,
@@ -217,6 +229,30 @@ impl fmt::Debug for ApiOperation {
                 .field("filename", filename)
                 .field("bytes", &format_args!("[REDACTED; {} bytes]", bytes.len()))
                 .finish(),
+            Self::Resize {
+                tab_id,
+                pane_id,
+                owner_id,
+                cols,
+                rows,
+            } => f
+                .debug_struct("Resize")
+                .field("tab_id", tab_id)
+                .field("pane_id", pane_id)
+                .field("owner_id", owner_id)
+                .field("cols", cols)
+                .field("rows", rows)
+                .finish(),
+            Self::ReleaseResize {
+                tab_id,
+                pane_id,
+                owner_id,
+            } => f
+                .debug_struct("ReleaseResize")
+                .field("tab_id", tab_id)
+                .field("pane_id", pane_id)
+                .field("owner_id", owner_id)
+                .finish(),
             Self::Close { tab_id, pane_id } => f
                 .debug_struct("Close")
                 .field("tab_id", tab_id)
@@ -237,6 +273,8 @@ pub enum ApiReply {
     Focused { tab_id: String, pane_id: String },
     Written { bytes: usize },
     ImageUploaded { path: String },
+    Resized { cols: u16, rows: u16 },
+    ResizeReleased,
     Closed,
     PaneResolved { pane_id: String },
 }

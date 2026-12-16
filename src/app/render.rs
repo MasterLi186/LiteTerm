@@ -1089,9 +1089,16 @@ impl App {
         self.force_terminal_render = false;
         if let Some(renderer) = &mut self.renderer {
             renderer.begin_pane_frame();
-            for (_pane_id, rect, terminal, search_hl_owned, is_active) in pane_render_items {
+            for (pane_id, rect, terminal, search_hl_owned, is_active) in pane_render_items {
                 let pane_rect = logical_to_physical_pane_content_rect(rect, frame_pixels_per_point);
-                let (cols, rows) = renderer.calculate_grid_size_for_rect(pane_rect);
+                let (desktop_cols, desktop_rows) = renderer.calculate_grid_size_for_rect(pane_rect);
+                self.last_desktop_pane_sizes
+                    .insert(pane_id.clone(), (desktop_cols, desktop_rows));
+                let (cols, rows) = self
+                    .remote_resize_overrides
+                    .get(&pane_id)
+                    .map(|&(_, c, r)| (c, r))
+                    .unwrap_or((desktop_cols, desktop_rows));
                 let search_hl =
                     search_hl_owned
                         .as_ref()
@@ -1107,7 +1114,7 @@ impl App {
                     let selection = is_active.then(|| term.selection_range()).flatten();
                     renderer.prepare_pane_draw(
                         gpu,
-                        &_pane_id,
+                        &pane_id,
                         pane_rect,
                         &term,
                         self.cursor_visible && is_active,

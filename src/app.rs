@@ -156,6 +156,10 @@ pub(super) struct App {
     api_outputs: api::OutputRegistry,
     api_streams: HashMap<String, (String, u64)>,
     api_ephemeral_tabs: HashSet<String>,
+    /// 远程 Web 端显式接管的面板 PTY 尺寸（pane_id -> (ws_owner_id, cols, rows)）。
+    remote_resize_overrides: HashMap<String, (u64, u16, u16)>,
+    /// 桌面端最近一次计算得到的面板网格尺寸，用于远程释放尺寸同步时立即还原。
+    last_desktop_pane_sizes: HashMap<String, (u16, u16)>,
     api_server: Option<HttpApiServer>,
     remote_controller: remote::RemoteController,
     /// Custom title-bar close button requests a normal event-loop shutdown.
@@ -381,6 +385,8 @@ impl App {
             api_outputs,
             api_streams: HashMap::new(),
             api_ephemeral_tabs: HashSet::new(),
+            remote_resize_overrides: HashMap::new(),
+            last_desktop_pane_sizes: HashMap::new(),
             api_server,
             remote_controller,
             exit_requested: false,
