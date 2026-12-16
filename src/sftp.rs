@@ -103,6 +103,10 @@ pub enum SftpCommand {
         reply_id: Option<u64>,
         source: crate::clipboard_image::ClipboardImageSource,
     },
+    AgyRead {
+        request: crate::agent_transcript::AgyReadRequest,
+        response: crate::api::ApiResponseSender,
+    },
     Reconnect,
     Shutdown,
 }
@@ -175,6 +179,10 @@ impl std::fmt::Debug for SftpCommand {
                 .debug_struct("UploadClipboardImage")
                 .field("session", session)
                 .field("source", source)
+                .finish_non_exhaustive(),
+            Self::AgyRead { request, .. } => formatter
+                .debug_struct("AgyRead")
+                .field("request", request)
                 .finish_non_exhaustive(),
             Self::Reconnect => formatter.write_str("Reconnect"),
             Self::Shutdown => formatter.write_str("Shutdown"),

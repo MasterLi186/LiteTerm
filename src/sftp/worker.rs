@@ -283,6 +283,36 @@ pub fn start_worker_for_pane(
                         result,
                     });
                 }
+                SftpCommand::AgyRead { request, response } => {
+                    if response.is_expired() {
+                        continue;
+                    }
+                    let need_reconnect = match connection.as_ref() {
+                        Err(_) => true,
+                        Ok((_, sftp, _)) => sftp.stat(Path::new(".")).is_err(),
+                    };
+                    if need_reconnect {
+                        connection = connect_sftp(&params);
+                        send_connection_result(&events, &tab_id, &connection);
+                    }
+                    let reply = match connection.as_ref() {
+                        Ok((_, sftp, remote_home)) => {
+                            crate::agent_transcript::execute_sftp(sftp, remote_home, request)
+                                .map(crate::api::ApiReply::JsonPayload)
+                                .map_err(|msg| {
+                                    if msg.contains("未找到") {
+                                        crate::api::ApiError::not_found(msg)
+                                    } else {
+                                        crate::api::ApiError::unavailable(msg)
+                                    }
+                                })
+                        }
+                        Err(err) => Err(crate::api::ApiError::unavailable(format!(
+                            "SSH SFTP 未就绪：{err}"
+                        ))),
+                    };
+                    let _ = response.respond(reply);
+                }
             }
         }
     });

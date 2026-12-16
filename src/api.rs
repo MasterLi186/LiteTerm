@@ -171,6 +171,7 @@ pub enum ApiOperation {
         extension: String,
         filename: Option<String>,
         bytes: Vec<u8>,
+        paste_to_terminal: bool,
     },
     Resize {
         tab_id: String,
@@ -190,6 +191,34 @@ pub enum ApiOperation {
     },
     ResolvePane {
         tab_id: String,
+    },
+    AgySessions {
+        tab_id: String,
+        pane_id: Option<String>,
+        provider: Option<String>,
+    },
+    AgyCommands {
+        tab_id: String,
+        pane_id: Option<String>,
+        provider: Option<String>,
+    },
+    AgyTranscript {
+        tab_id: String,
+        pane_id: Option<String>,
+        provider: Option<String>,
+        conversation_id: String,
+        source_hint: Option<String>,
+        since_offset: Option<u64>,
+        before_offset: Option<u64>,
+        max_bytes: Option<usize>,
+    },
+    AgySend {
+        tab_id: String,
+        pane_id: Option<String>,
+        provider: Option<String>,
+        conversation_id: String,
+        workspace: Option<String>,
+        prompt: String,
     },
 }
 
@@ -221,6 +250,7 @@ impl fmt::Debug for ApiOperation {
                 extension,
                 filename,
                 bytes,
+                paste_to_terminal,
             } => f
                 .debug_struct("UploadImage")
                 .field("tab_id", tab_id)
@@ -228,6 +258,7 @@ impl fmt::Debug for ApiOperation {
                 .field("extension", extension)
                 .field("filename", filename)
                 .field("bytes", &format_args!("[REDACTED; {} bytes]", bytes.len()))
+                .field("paste_to_terminal", paste_to_terminal)
                 .finish(),
             Self::Resize {
                 tab_id,
@@ -262,6 +293,65 @@ impl fmt::Debug for ApiOperation {
                 .debug_struct("ResolvePane")
                 .field("tab_id", tab_id)
                 .finish(),
+            Self::AgySessions {
+                tab_id,
+                pane_id,
+                provider,
+            } => f
+                .debug_struct("AgySessions")
+                .field("tab_id", tab_id)
+                .field("pane_id", pane_id)
+                .field("provider", provider)
+                .finish(),
+            Self::AgyCommands {
+                tab_id,
+                pane_id,
+                provider,
+            } => f
+                .debug_struct("AgyCommands")
+                .field("tab_id", tab_id)
+                .field("pane_id", pane_id)
+                .field("provider", provider)
+                .finish(),
+            Self::AgyTranscript {
+                tab_id,
+                pane_id,
+                provider,
+                conversation_id,
+                source_hint,
+                since_offset,
+                before_offset,
+                max_bytes,
+            } => f
+                .debug_struct("AgyTranscript")
+                .field("tab_id", tab_id)
+                .field("pane_id", pane_id)
+                .field("provider", provider)
+                .field("conversation_id", conversation_id)
+                .field("source_hint", source_hint)
+                .field("since_offset", since_offset)
+                .field("before_offset", before_offset)
+                .field("max_bytes", max_bytes)
+                .finish(),
+            Self::AgySend {
+                tab_id,
+                pane_id,
+                provider,
+                conversation_id,
+                workspace,
+                prompt,
+            } => f
+                .debug_struct("AgySend")
+                .field("tab_id", tab_id)
+                .field("pane_id", pane_id)
+                .field("provider", provider)
+                .field("conversation_id", conversation_id)
+                .field("workspace", workspace)
+                .field(
+                    "prompt",
+                    &format_args!("[REDACTED; {} bytes]", prompt.len()),
+                )
+                .finish(),
         }
     }
 }
@@ -277,6 +367,7 @@ pub enum ApiReply {
     ResizeReleased,
     Closed,
     PaneResolved { pane_id: String },
+    JsonPayload(serde_json::Value),
 }
 
 pub type ApiReplyResult = Result<ApiReply, ApiError>;

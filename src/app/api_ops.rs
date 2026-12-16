@@ -499,6 +499,7 @@ impl App {
                 extension,
                 filename,
                 bytes,
+                paste_to_terminal,
             } => {
                 let prepared =
                     self.resolve_api_pane(&tab_id, pane_id.as_deref())
@@ -549,7 +550,7 @@ impl App {
                     Err(error) => Err(error),
                     Ok((pane_id, session, ssh_user)) => {
                         self.pending_remote_image_uploads
-                            .retain(|_, sender| !sender.is_expired());
+                            .retain(|_, (sender, _)| !sender.is_expired());
                         self.next_remote_image_upload_id =
                             self.next_remote_image_upload_id.wrapping_add(1).max(1);
                         let reply_id = self.next_remote_image_upload_id;
@@ -585,7 +586,8 @@ impl App {
                                 ))));
                                 return true;
                             }
-                            self.pending_remote_image_uploads.insert(reply_id, response);
+                            self.pending_remote_image_uploads
+                                .insert(reply_id, (response, paste_to_terminal));
                             return true;
                         }
                         let proxy = self.proxy.clone();
@@ -602,7 +604,8 @@ impl App {
                                 });
                             }) {
                             Ok(_) => {
-                                self.pending_remote_image_uploads.insert(reply_id, response);
+                                self.pending_remote_image_uploads
+                                    .insert(reply_id, (response, paste_to_terminal));
                             }
                             Err(error) => {
                                 let _ = response.respond(Err(api::ApiError::new(
@@ -710,6 +713,335 @@ impl App {
                     }
                     Ok(api::ApiReply::PaneResolved { pane_id })
                 })
+            }
+            api::ApiOperation::AgySessions {
+                tab_id,
+                pane_id,
+                provider,
+            } => {
+                let parsed_provider =
+                    match agent_transcript::AgentProvider::parse(provider.as_deref()) {
+                        Ok(p) => p,
+                        Err(msg) => {
+                            let _ = response.respond(Err(api::ApiError::bad_request(msg)));
+                            return true;
+                        }
+                    };
+                let prepared = self.resolve_api_pane(&tab_id, pane_id.as_deref()).and_then(
+                    |resolved_pane_id| {
+                        let index = self
+                            .tab_manager
+                            .find_by_id(&tab_id)
+                            .ok_or_else(|| api::ApiError::not_found("标签不存在"))?;
+                        let tab = &self.tab_manager.tabs[index];
+                        if !tab.tab_type.is_terminal() {
+                            return Err(api::ApiError::not_found("标签没有终端面板"));
+                        }
+                        let pane = tab
+                            .pane(&resolved_pane_id)
+                            .ok_or_else(|| api::ApiError::not_found("终端面板不存在"))?;
+                        let mut tab_hint = tab.label.clone();
+                        if let Ok(terminal) = pane.terminal.lock() {
+                            if let Some(snap) = terminal.api_snapshot(0) {
+                                if !snap.text.is_empty() {
+                                    tab_hint.push('\n');
+                                    tab_hint.push_str(&snap.text);
+                                }
+                            }
+                        }
+                        let is_ssh = match &tab.tab_type {
+                            TabType::Local { .. } => false,
+                            TabType::Ssh { .. } => true,
+                            _ => {
+                                return Err(api::ApiError::bad_request(
+                                    "当前会话类型暂不支持 Agent 对话视图（仅本地与 SSH 终端支持）",
+                                ));
+                            }
+                        };
+                        Ok((
+                            resolved_pane_id,
+                            pane.completion.session().clone(),
+                            is_ssh,
+                            tab_hint,
+                        ))
+                    },
+                );
+                match prepared {
+                    Err(error) => Err(error),
+                    Ok((resolved_pane_id, session, is_ssh, tab_hint)) => {
+                        let request = agent_transcript::AgyReadRequest::ListSessions {
+                            provider: parsed_provider,
+                            tab_hint,
+                        };
+                        if is_ssh {
+                            let worker =
+                                self.sftp_workers.get(&resolved_pane_id).and_then(|worker| {
+                                    (worker.tab_id() == tab_id
+                                        && worker.pane_id() == resolved_pane_id
+                                        && worker.session() == &session)
+                                        .then_some(worker)
+                                });
+                            let Some(worker) = worker else {
+                                let _ = response.respond(Err(api::ApiError::unavailable(
+                                    "SSH 尚未建立 SFTP 通道，暂无法读取远端 Agent 会话",
+                                )));
+                                return true;
+                            };
+                            if let Err(error) =
+                                worker.send(sftp::SftpCommand::AgyRead { request, response })
+                            {
+                                log::warn!("提交 SFTP 读取 Agent 会话列表失败: {error}");
+                            }
+                            return true;
+                        }
+                        let _ = std::thread::Builder::new()
+                            .name("liteterm-agent-local".to_string())
+                            .spawn(move || {
+                                let reply = agent_transcript::execute_local(request)
+                                    .map(api::ApiReply::JsonPayload)
+                                    .map_err(|msg| api::ApiError::unavailable(msg));
+                                let _ = response.respond(reply);
+                            });
+                        return true;
+                    }
+                }
+            }
+            api::ApiOperation::AgyCommands {
+                tab_id,
+                pane_id,
+                provider,
+            } => {
+                let parsed_provider =
+                    match agent_transcript::AgentProvider::parse(provider.as_deref()) {
+                        Ok(p) => p,
+                        Err(msg) => {
+                            let _ = response.respond(Err(api::ApiError::bad_request(msg)));
+                            return true;
+                        }
+                    };
+                let prepared = self.resolve_api_pane(&tab_id, pane_id.as_deref()).and_then(
+                    |resolved_pane_id| {
+                        let index = self
+                            .tab_manager
+                            .find_by_id(&tab_id)
+                            .ok_or_else(|| api::ApiError::not_found("标签不存在"))?;
+                        let tab = &self.tab_manager.tabs[index];
+                        if !tab.tab_type.is_terminal() {
+                            return Err(api::ApiError::not_found("标签没有终端面板"));
+                        }
+                        let pane = tab
+                            .pane(&resolved_pane_id)
+                            .ok_or_else(|| api::ApiError::not_found("终端面板不存在"))?;
+                        let is_ssh = match &tab.tab_type {
+                            TabType::Local { .. } => false,
+                            TabType::Ssh { .. } => true,
+                            _ => {
+                                return Err(api::ApiError::bad_request(
+                                    "当前会话类型暂不支持 Agent 技能列表（仅本地与 SSH 终端支持）",
+                                ));
+                            }
+                        };
+                        Ok((resolved_pane_id, pane.completion.session().clone(), is_ssh))
+                    },
+                );
+                match prepared {
+                    Err(error) => Err(error),
+                    Ok((resolved_pane_id, session, is_ssh)) => {
+                        let request = agent_transcript::AgyReadRequest::ListCommands {
+                            provider: parsed_provider,
+                        };
+                        if is_ssh {
+                            let worker =
+                                self.sftp_workers.get(&resolved_pane_id).and_then(|worker| {
+                                    (worker.tab_id() == tab_id
+                                        && worker.pane_id() == resolved_pane_id
+                                        && worker.session() == &session)
+                                        .then_some(worker)
+                                });
+                            let Some(worker) = worker else {
+                                let _ = response.respond(Err(api::ApiError::unavailable(
+                                    "SSH 尚未建立 SFTP 通道，暂无法读取远端 Agent 技能",
+                                )));
+                                return true;
+                            };
+                            if let Err(error) =
+                                worker.send(sftp::SftpCommand::AgyRead { request, response })
+                            {
+                                log::warn!("提交 SFTP 读取 Agent 技能列表失败: {error}");
+                            }
+                            return true;
+                        }
+                        let _ = std::thread::Builder::new()
+                            .name("liteterm-agent-cmds-local".to_string())
+                            .spawn(move || {
+                                let reply = agent_transcript::execute_local(request)
+                                    .map(api::ApiReply::JsonPayload)
+                                    .map_err(|msg| api::ApiError::unavailable(msg));
+                                let _ = response.respond(reply);
+                            });
+                        return true;
+                    }
+                }
+            }
+            api::ApiOperation::AgyTranscript {
+                tab_id,
+                pane_id,
+                provider,
+                conversation_id,
+                source_hint,
+                since_offset,
+                before_offset,
+                max_bytes,
+            } => {
+                let parsed_provider =
+                    match agent_transcript::AgentProvider::parse(provider.as_deref()) {
+                        Ok(p) => p,
+                        Err(msg) => {
+                            let _ = response.respond(Err(api::ApiError::bad_request(msg)));
+                            return true;
+                        }
+                    };
+                if let Err(msg) = agent_transcript::validate_conversation_id(&conversation_id) {
+                    let _ = response.respond(Err(api::ApiError::bad_request(msg)));
+                    return true;
+                }
+                let prepared = self.resolve_api_pane(&tab_id, pane_id.as_deref()).and_then(
+                    |resolved_pane_id| {
+                        let index = self
+                            .tab_manager
+                            .find_by_id(&tab_id)
+                            .ok_or_else(|| api::ApiError::not_found("标签不存在"))?;
+                        let tab = &self.tab_manager.tabs[index];
+                        if !tab.tab_type.is_terminal() {
+                            return Err(api::ApiError::not_found("标签没有终端面板"));
+                        }
+                        let pane = tab
+                            .pane(&resolved_pane_id)
+                            .ok_or_else(|| api::ApiError::not_found("终端面板不存在"))?;
+                        let is_ssh = match &tab.tab_type {
+                            TabType::Local { .. } => false,
+                            TabType::Ssh { .. } => true,
+                            _ => {
+                                return Err(api::ApiError::bad_request(
+                                    "当前会话类型暂不支持 Agent 对话视图（仅本地与 SSH 终端支持）",
+                                ));
+                            }
+                        };
+                        Ok((resolved_pane_id, pane.completion.session().clone(), is_ssh))
+                    },
+                );
+                match prepared {
+                    Err(error) => Err(error),
+                    Ok((resolved_pane_id, session, is_ssh)) => {
+                        let request = agent_transcript::AgyReadRequest::ReadTranscript {
+                            tab_id: tab_id.clone(),
+                            provider: parsed_provider,
+                            conversation_id,
+                            source_hint,
+                            since_offset,
+                            before_offset,
+                            max_bytes: agent_transcript::clamp_max_bytes(max_bytes),
+                        };
+                        if is_ssh {
+                            let worker =
+                                self.sftp_workers.get(&resolved_pane_id).and_then(|worker| {
+                                    (worker.tab_id() == tab_id
+                                        && worker.pane_id() == resolved_pane_id
+                                        && worker.session() == &session)
+                                        .then_some(worker)
+                                });
+                            let Some(worker) = worker else {
+                                let _ = response.respond(Err(api::ApiError::unavailable(
+                                    "SSH 尚未建立 SFTP 通道，暂无法读取远端 Agent 对话",
+                                )));
+                                return true;
+                            };
+                            if let Err(error) =
+                                worker.send(sftp::SftpCommand::AgyRead { request, response })
+                            {
+                                log::warn!("提交 SFTP 读取 Agent 对话失败: {error}");
+                            }
+                            return true;
+                        }
+                        let _ = std::thread::Builder::new()
+                            .name("liteterm-agent-local".to_string())
+                            .spawn(move || {
+                                let reply = agent_transcript::execute_local(request)
+                                    .map(api::ApiReply::JsonPayload)
+                                    .map_err(|msg| {
+                                        if msg.contains("未找到") {
+                                            api::ApiError::not_found(msg)
+                                        } else {
+                                            api::ApiError::unavailable(msg)
+                                        }
+                                    });
+                                let _ = response.respond(reply);
+                            });
+                        return true;
+                    }
+                }
+            }
+            api::ApiOperation::AgySend {
+                tab_id,
+                pane_id,
+                provider,
+                conversation_id,
+                workspace,
+                prompt,
+            } => {
+                let parsed_provider =
+                    match agent_transcript::AgentProvider::parse(provider.as_deref()) {
+                        Ok(p) => p,
+                        Err(msg) => {
+                            let _ = response.respond(Err(api::ApiError::bad_request(msg)));
+                            return true;
+                        }
+                    };
+                self.resolve_api_pane(&tab_id, pane_id.as_deref())
+                    .and_then(|_| {
+                        let index = self
+                            .tab_manager
+                            .find_by_id(&tab_id)
+                            .ok_or_else(|| api::ApiError::not_found("标签不存在"))?;
+                        let tab = &self.tab_manager.tabs[index];
+                        if !tab.tab_type.is_terminal() {
+                            return Err(api::ApiError::not_found("标签没有终端面板"));
+                        }
+                        let start_result = match &tab.tab_type {
+                            TabType::Local { .. } => agent_transcript::runner().start_local(
+                                tab_id.clone(),
+                                parsed_provider,
+                                conversation_id.clone(),
+                                workspace,
+                                prompt,
+                            ),
+                            TabType::Ssh { params, .. } => agent_transcript::runner().start_ssh(
+                                tab_id.clone(),
+                                parsed_provider,
+                                params.clone(),
+                                conversation_id.clone(),
+                                workspace,
+                                prompt,
+                            ),
+                            _ => {
+                                return Err(api::ApiError::bad_request(
+                                    "当前会话类型不支持后台直连 Agent（仅本地与 SSH 终端支持）",
+                                ));
+                            }
+                        };
+                        match start_result {
+                            Ok(()) => Ok(api::ApiReply::JsonPayload(serde_json::json!({
+                                "ok": true,
+                                "provider": parsed_provider.as_str(),
+                                "conversation_id": conversation_id,
+                                "running": true,
+                            }))),
+                            Err(msg) if msg.contains("正在执行") => {
+                                Err(api_conflict("agent_busy", "该会话正在执行上一条消息"))
+                            }
+                            Err(msg) => Err(api::ApiError::bad_request(msg)),
+                        }
+                    })
             }
         };
         let _ = response.respond(reply);

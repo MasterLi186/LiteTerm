@@ -328,9 +328,17 @@ impl App {
                     reply_id.and_then(|id| self.pending_remote_image_uploads.remove(&id));
                 match result {
                     Ok(local_path) => {
-                        let pasted =
-                            self.write_pane_user_paste(&tab_id, &pane_id, &session, &local_path);
-                        if let Some(sender) = web_reply {
+                        let paste_to_terminal = match (reply_id, &web_reply) {
+                            (None, _) => true,
+                            (Some(_), Some((_, paste))) => *paste,
+                            (Some(_), None) => false,
+                        };
+                        let pasted = if paste_to_terminal {
+                            self.write_pane_user_paste(&tab_id, &pane_id, &session, &local_path)
+                        } else {
+                            true
+                        };
+                        if let Some((sender, _)) = web_reply {
                             if pasted {
                                 let _ = sender
                                     .respond(Ok(api::ApiReply::ImageUploaded { path: local_path }));
@@ -342,7 +350,7 @@ impl App {
                         }
                     }
                     Err(error) => {
-                        if let Some(sender) = web_reply {
+                        if let Some((sender, _)) = web_reply {
                             let _ = sender.respond(Err(api::ApiError::new(
                                 axum::http::StatusCode::BAD_GATEWAY,
                                 "image_upload_failed",
@@ -518,7 +526,9 @@ impl App {
                     worker_event,
                 ) else {
                     if let Some(reply_id) = web_image_reply_id {
-                        if let Some(sender) = self.pending_remote_image_uploads.remove(&reply_id) {
+                        if let Some((sender, _)) =
+                            self.pending_remote_image_uploads.remove(&reply_id)
+                        {
                             let _ = sender.respond(Err(api::ApiError::not_found(
                                 "上传目标标签已关闭或已重连",
                             )));
@@ -567,13 +577,22 @@ impl App {
                             reply_id.and_then(|id| self.pending_remote_image_uploads.remove(&id));
                         match result {
                             Ok(remote_path) => {
-                                let pasted = self.write_pane_user_paste(
-                                    &tab_id,
-                                    &pane_id,
-                                    &session,
-                                    &remote_path,
-                                );
-                                if let Some(sender) = web_reply {
+                                let paste_to_terminal = match (reply_id, &web_reply) {
+                                    (None, _) => true,
+                                    (Some(_), Some((_, paste))) => *paste,
+                                    (Some(_), None) => false,
+                                };
+                                let pasted = if paste_to_terminal {
+                                    self.write_pane_user_paste(
+                                        &tab_id,
+                                        &pane_id,
+                                        &session,
+                                        &remote_path,
+                                    )
+                                } else {
+                                    true
+                                };
+                                if let Some((sender, _)) = web_reply {
                                     if pasted {
                                         let _ = sender.respond(Ok(api::ApiReply::ImageUploaded {
                                             path: remote_path,
@@ -586,7 +605,7 @@ impl App {
                                 }
                             }
                             Err(error) => {
-                                if let Some(sender) = web_reply {
+                                if let Some((sender, _)) = web_reply {
                                     let _ = sender.respond(Err(api::ApiError::new(
                                         axum::http::StatusCode::BAD_GATEWAY,
                                         "image_upload_failed",

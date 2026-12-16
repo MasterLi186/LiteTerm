@@ -64,7 +64,7 @@ pub(super) struct App {
     next_remote_monitor_generation: u64,
     completion_request_id: u64,
     next_remote_image_upload_id: u64,
-    pending_remote_image_uploads: HashMap<u64, api::ApiResponseSender>,
+    pending_remote_image_uploads: HashMap<u64, (api::ApiResponseSender, bool)>,
     completion_popup_snapshot: Option<completion_popup::CompletionPopupSnapshot>,
     completion_popup_epoch: u64,
     zmodem_controls: HashMap<String, ZmodemControlSlot>,

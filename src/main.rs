@@ -13,6 +13,7 @@ use winit::{
 };
 
 mod adb_history;
+mod agent_transcript;
 mod app;
 mod app_api_server;
 mod app_completion;

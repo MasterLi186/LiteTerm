@@ -124,6 +124,11 @@ pub fn build_remote_router(state: RemoteAppState) -> Router {
         .route("/api/v1/tabs/{id}/read", get(read_tab))
         .route("/api/v1/tabs/{id}/write", post(write_tab))
         .route("/api/v1/tabs/{id}/snapshot", get(snapshot_tab))
+        .route("/api/v1/tabs/{id}/agy/sessions", get(agy_sessions_tab))
+        .route("/api/v1/tabs/{id}/agy/commands", get(agy_commands_tab))
+        .route("/api/v1/tabs/{id}/agy/transcript", get(agy_transcript_tab))
+        .route("/api/v1/tabs/{id}/agy/send", post(agy_send_tab))
+        .route("/api/v1/tabs/{id}/agy/cancel", post(agy_cancel_tab))
         .route("/api/v1/tabs/{id}/ws", get(ws_tab))
         .route("/api/v1/saved-ssh", get(saved_ssh))
         .route("/api/v1/saved-ssh/open", post(open_saved_ssh))
@@ -1146,6 +1151,192 @@ async fn snapshot_tab(
     }
 }
 
+#[derive(Deserialize)]
+struct AgySessionsQuery {
+    pane_id: Option<String>,
+    provider: Option<String>,
+}
+
+async fn agy_sessions_tab(
+    State(state): State<RemoteAppState>,
+    headers: HeaderMap,
+    AxumPath(tab_id): AxumPath<String>,
+    Query(query): Query<AgySessionsQuery>,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Unauthorized");
+    }
+    match state
+        .bridge
+        .call(api::ApiOperation::AgySessions {
+            tab_id,
+            pane_id: query.pane_id,
+            provider: query.provider,
+        })
+        .await
+    {
+        Ok(api::ApiReply::JsonPayload(payload)) => json_ok(payload),
+        Ok(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unexpected_reply",
+            "内部响应类型异常",
+        ),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn agy_commands_tab(
+    State(state): State<RemoteAppState>,
+    headers: HeaderMap,
+    AxumPath(tab_id): AxumPath<String>,
+    Query(query): Query<AgySessionsQuery>,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Unauthorized");
+    }
+    match state
+        .bridge
+        .call(api::ApiOperation::AgyCommands {
+            tab_id,
+            pane_id: query.pane_id,
+            provider: query.provider,
+        })
+        .await
+    {
+        Ok(api::ApiReply::JsonPayload(payload)) => json_ok(payload),
+        Ok(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unexpected_reply",
+            "内部响应类型异常",
+        ),
+        Err(error) => error.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AgyTranscriptQuery {
+    pane_id: Option<String>,
+    provider: Option<String>,
+    conversation_id: String,
+    source_hint: Option<String>,
+    since_offset: Option<u64>,
+    before_offset: Option<u64>,
+    max_bytes: Option<usize>,
+}
+
+async fn agy_transcript_tab(
+    State(state): State<RemoteAppState>,
+    headers: HeaderMap,
+    AxumPath(tab_id): AxumPath<String>,
+    Query(query): Query<AgyTranscriptQuery>,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Unauthorized");
+    }
+    match state
+        .bridge
+        .call(api::ApiOperation::AgyTranscript {
+            tab_id,
+            pane_id: query.pane_id,
+            provider: query.provider,
+            conversation_id: query.conversation_id,
+            source_hint: query.source_hint,
+            since_offset: query.since_offset,
+            before_offset: query.before_offset,
+            max_bytes: query.max_bytes,
+        })
+        .await
+    {
+        Ok(api::ApiReply::JsonPayload(payload)) => json_ok(payload),
+        Ok(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unexpected_reply",
+            "内部响应类型异常",
+        ),
+        Err(error) => error.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AgySendPayload {
+    pane_id: Option<String>,
+    provider: Option<String>,
+    conversation_id: String,
+    workspace: Option<String>,
+    prompt: String,
+}
+
+async fn agy_send_tab(
+    State(state): State<RemoteAppState>,
+    headers: HeaderMap,
+    AxumPath(tab_id): AxumPath<String>,
+    body: axum::body::Body,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Unauthorized");
+    }
+    let payload: AgySendPayload = match read_json_body(body).await {
+        Ok(payload) => payload,
+        Err(error) => return error.into_response(),
+    };
+    match state
+        .bridge
+        .call(api::ApiOperation::AgySend {
+            tab_id,
+            pane_id: payload.pane_id,
+            provider: payload.provider,
+            conversation_id: payload.conversation_id,
+            workspace: payload.workspace,
+            prompt: payload.prompt,
+        })
+        .await
+    {
+        Ok(api::ApiReply::JsonPayload(value)) => json_ok(value),
+        Ok(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unexpected_reply",
+            "内部响应类型异常",
+        ),
+        Err(error) => error.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AgyCancelPayload {
+    provider: Option<String>,
+    conversation_id: String,
+}
+
+async fn agy_cancel_tab(
+    State(state): State<RemoteAppState>,
+    headers: HeaderMap,
+    AxumPath(tab_id): AxumPath<String>,
+    body: axum::body::Body,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Unauthorized");
+    }
+    let payload: AgyCancelPayload = match read_json_body(body).await {
+        Ok(payload) => payload,
+        Err(error) => return error.into_response(),
+    };
+    let parsed_provider =
+        match crate::agent_transcript::AgentProvider::parse(payload.provider.as_deref()) {
+            Ok(p) => p,
+            Err(msg) => return json_error(StatusCode::BAD_REQUEST, "bad_request", msg),
+        };
+    let valid_id = match crate::agent_transcript::validate_conversation_id(&payload.conversation_id)
+    {
+        Ok(id) => id,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, "bad_request", msg),
+    };
+    let cancelled = crate::agent_transcript::runner().cancel(&tab_id, parsed_provider, valid_id);
+    json_ok(serde_json::json!({
+        "ok": true,
+        "cancelled": cancelled,
+    }))
+}
+
 async fn saved_ssh(State(state): State<RemoteAppState>, headers: HeaderMap) -> Response {
     if !is_authenticated(&state, &headers) {
         return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "Unauthorized");
@@ -1297,6 +1488,10 @@ async fn open_saved_ssh(
 // 终端 WebSocket（直连与中转隧道共用同一核心会话循环）
 // ---------------------------------------------------------------------------
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WsClientMsg {
@@ -1332,6 +1527,8 @@ enum WsClientMsg {
     },
     ImageCommit {
         upload_id: String,
+        #[serde(default = "default_true")]
+        paste_to_terminal: bool,
     },
     ImageCancel {
         upload_id: String,
@@ -2485,7 +2682,10 @@ async fn run_terminal_ws_core(
                             }
                         }
                     }
-                    WsClientMsg::ImageCommit { upload_id } => {
+                    WsClientMsg::ImageCommit {
+                        upload_id,
+                        paste_to_terminal,
+                    } => {
                         let Some(pending) = pending_image.take() else {
                             if !send_ws_control_json(
                                 &out_tx,
@@ -2589,6 +2789,7 @@ async fn run_terminal_ws_core(
                                         extension,
                                         filename,
                                         bytes: pending.bytes,
+                                        paste_to_terminal,
                                     },
                                     deadline,
                                 )
