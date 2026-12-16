@@ -1,3 +1,6 @@
+use std::path::Path;
+use std::sync::OnceLock;
+
 const MAX_LOGICAL_LINE_CHARS: usize = 2048;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,21 +32,31 @@ pub struct TerminalLink {
     pub span: GridSpan,
 }
 
-pub fn link_at(
+pub fn osc8_link_at(
     cells: &[LinkCell],
     point_col: usize,
-    explicit_osc8: Option<&str>,
+    uri: &str,
     allow_local_paths: bool,
-    allow_relative_paths: bool,
 ) -> Option<TerminalLink> {
     let cells = bounded_cells(cells);
     let point_index = cells.iter().position(|cell| {
         point_col >= cell.start_col && point_col < cell.start_col.saturating_add(cell.width.max(1))
     })?;
-    if let Some(uri) = explicit_osc8 {
-        if let Some(url) = normalize_http_url(uri) {
+    if let Some(url) = normalize_http_url(uri) {
+        return Some(TerminalLink {
+            target: LinkTarget::Url(url),
+            span: GridSpan {
+                start_col: cells[point_index].start_col,
+                end_col: cells[point_index]
+                    .start_col
+                    .saturating_add(cells[point_index].width.max(1)),
+            },
+        });
+    }
+    if allow_local_paths {
+        if let Some(target) = normalize_file_url(uri).or_else(|| normalize_local_path(uri, false)) {
             return Some(TerminalLink {
-                target: LinkTarget::Url(url),
+                target,
                 span: GridSpan {
                     start_col: cells[point_index].start_col,
                     end_col: cells[point_index]
@@ -52,20 +65,26 @@ pub fn link_at(
                 },
             });
         }
-        if allow_local_paths {
-            if let Some(target) = normalize_file_url(uri) {
-                return Some(TerminalLink {
-                    target,
-                    span: GridSpan {
-                        start_col: cells[point_index].start_col,
-                        end_col: cells[point_index]
-                            .start_col
-                            .saturating_add(cells[point_index].width.max(1)),
-                    },
-                });
-            }
+    }
+    None
+}
+
+pub fn link_at(
+    cells: &[LinkCell],
+    point_col: usize,
+    explicit_osc8: Option<&str>,
+    allow_local_paths: bool,
+    allow_relative_paths: bool,
+) -> Option<TerminalLink> {
+    if let Some(uri) = explicit_osc8 {
+        if let Some(link) = osc8_link_at(cells, point_col, uri, allow_local_paths) {
+            return Some(link);
         }
     }
+    let cells = bounded_cells(cells);
+    let point_index = cells.iter().position(|cell| {
+        point_col >= cell.start_col && point_col < cell.start_col.saturating_add(cell.width.max(1))
+    })?;
 
     let (token_start, token_end) = token_bounds(cells, point_index);
     let token_cells = &cells[token_start..token_end];
@@ -114,15 +133,23 @@ pub fn link_at(
 }
 
 fn http_url_at(token: &str, point_char: usize) -> Option<(String, usize, usize)> {
-    let chars = token.chars().collect::<Vec<_>>();
     for (start_byte, _) in token.char_indices() {
         let start_char = token[..start_byte].chars().count();
         let suffix = &token[start_byte..];
         if !(suffix.starts_with("http://") || suffix.starts_with("https://")) {
             continue;
         }
-        let (candidate, _, trim_right) = trim_token(suffix);
-        let end_char = chars.len().saturating_sub(trim_right);
+        // RFC 3986 HTTP(S) URL 仅包含可打印 ASCII；在终端中遇到中文正文/非 ASCII 字符即截断，
+        // 避免把紧跟在 URL 后的中文标点或说明文字（如「），正在等待」）拼入链接。
+        let ascii_end_byte = suffix
+            .char_indices()
+            .find(|&(_, ch)| !ch.is_ascii() || ch.is_ascii_control())
+            .map(|(idx, _)| idx)
+            .unwrap_or(suffix.len());
+        let raw_suffix = &suffix[..ascii_end_byte];
+        let raw_suffix_chars = raw_suffix.chars().count();
+        let (candidate, _, trim_right) = trim_token(raw_suffix);
+        let end_char = start_char + raw_suffix_chars.saturating_sub(trim_right);
         if point_char < start_char || point_char >= end_char {
             continue;
         }
@@ -149,8 +176,42 @@ fn token_bounds(cells: &[LinkCell], point_index: usize) -> (usize, usize) {
     (start, end)
 }
 
+fn is_cjk_or_fullwidth_punctuation(ch: char) -> bool {
+    matches!(
+        ch,
+        '（' | '）'
+            | '【'
+            | '】'
+            | '「'
+            | '」'
+            | '『'
+            | '』'
+            | '《'
+            | '》'
+            | '〈'
+            | '〉'
+            | '，'
+            | '。'
+            | '；'
+            | '：'
+            | '！'
+            | '？'
+            | '、'
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+            | '—'
+            | '…'
+            | '·'
+            | '｜'
+    )
+}
+
 fn is_token_separator(ch: char) -> bool {
-    ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>')
+    ch.is_whitespace()
+        || matches!(ch, '"' | '\'' | '`' | '<' | '>')
+        || is_cjk_or_fullwidth_punctuation(ch)
 }
 
 fn trim_token(token: &str) -> (&str, usize, usize) {
@@ -207,20 +268,206 @@ fn normalize_http_url(raw: &str) -> Option<String> {
     Some(raw.to_owned())
 }
 
+fn local_hostname() -> Option<&'static str> {
+    static HOSTNAME: OnceLock<Option<String>> = OnceLock::new();
+    HOSTNAME
+        .get_or_init(|| {
+            #[cfg(unix)]
+            {
+                let mut buf = [0u8; 256];
+                // SAFETY: 传入有效可写缓冲区及长度。
+                if unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) }
+                    == 0
+                {
+                    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                    if let Ok(name) = std::str::from_utf8(&buf[..len]) {
+                        let trimmed = name.trim();
+                        if !trimmed.is_empty() {
+                            return Some(trimmed.to_owned());
+                        }
+                    }
+                }
+            }
+            std::env::var("HOSTNAME")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        })
+        .as_deref()
+}
+
+fn parse_line_fragment(fragment: &str) -> Option<(u32, Option<u32>)> {
+    let rest = fragment.strip_prefix('L')?;
+    let first_part = rest.split('-').next().unwrap_or(rest);
+    if let Some((line_str, col_str)) = first_part
+        .split_once(':')
+        .or_else(|| first_part.split_once('C'))
+    {
+        let line = line_str.parse::<u32>().ok()?;
+        let col = col_str.parse::<u32>().ok()?;
+        return Some((line, Some(col)));
+    }
+    let line = first_part.parse::<u32>().ok()?;
+    Some((line, None))
+}
+
 fn normalize_file_url(raw: &str) -> Option<LinkTarget> {
     let rest = raw.strip_prefix("file://")?;
-    let encoded_path = if rest.starts_with('/') {
+    let encoded_with_frag = if rest.starts_with('/') {
         rest
     } else if let Some(path) = rest.strip_prefix("localhost/") {
+        &raw[raw.len() - path.len() - 1..]
+    } else if let Some((host, path)) = rest.split_once('/') {
+        let is_local = local_hostname().is_some_and(|local| host.eq_ignore_ascii_case(local));
+        if !is_local {
+            return None;
+        }
         &raw[raw.len() - path.len() - 1..]
     } else {
         return None;
     };
-    if encoded_path.contains(['?', '#']) {
+    if encoded_with_frag.contains('?') {
         return None;
     }
+    let (encoded_path, frag_pos) = match encoded_with_frag.split_once('#') {
+        Some((path_part, fragment)) => {
+            let parsed = parse_line_fragment(fragment)?;
+            (path_part, Some(parsed))
+        }
+        None => (encoded_with_frag, None),
+    };
     let path = percent_decode_utf8(encoded_path)?;
-    normalize_local_path(&path, false)
+    match normalize_local_path(&path, false)? {
+        LinkTarget::LocalPath { path, line, column } => Some(LinkTarget::LocalPath {
+            path,
+            line: line.or_else(|| frag_pos.map(|(l, _)| l)),
+            column: column.or_else(|| frag_pos.and_then(|(_, c)| c)),
+        }),
+        other => Some(other),
+    }
+}
+
+/// 仅用于本地终端的兜底相对路径/文件名识别：当单元格没有有效 OSC 8 链接，
+/// 且不是绝对路径或 HTTP URL 时，基于前台进程真实工作目录校验文件是否实际存在。
+///
+/// 优先使用点击位置所在的连续下划线片段（避免紧贴在左侧的残余文本粘连，
+/// 也支持含空格文件名及 Markdown 渲染下划线变空格的情况），再回退到常规空白分词。
+pub fn resolve_local_relative_link(
+    cells: &[LinkCell],
+    point_col: usize,
+    underlined_span: Option<(usize, usize)>,
+    cwd: &Path,
+) -> Option<TerminalLink> {
+    if !cwd.is_absolute() {
+        return None;
+    }
+    let cells = bounded_cells(cells);
+    let point_index = cells.iter().position(|cell| {
+        point_col >= cell.start_col && point_col < cell.start_col.saturating_add(cell.width.max(1))
+    })?;
+
+    if let Some((u_start, u_end)) = underlined_span {
+        if u_start <= point_index && point_index < u_end && u_end <= cells.len() {
+            let raw = cells[u_start..u_end]
+                .iter()
+                .map(|cell| cell.ch)
+                .collect::<String>();
+            if let Some(link) = try_resolve_relative_slice(cells, u_start, u_end, &raw, cwd, true) {
+                return Some(link);
+            }
+        }
+    }
+
+    let (token_start, token_end) = token_bounds(cells, point_index);
+    let raw = cells[token_start..token_end]
+        .iter()
+        .map(|cell| cell.ch)
+        .collect::<String>();
+    try_resolve_relative_slice(cells, token_start, token_end, &raw, cwd, false)
+}
+
+fn try_resolve_relative_slice(
+    cells: &[LinkCell],
+    slice_start: usize,
+    slice_end: usize,
+    raw: &str,
+    cwd: &Path,
+    allow_space_underscore_fallback: bool,
+) -> Option<TerminalLink> {
+    let trimmed_ws = raw.trim();
+    if trimmed_ws.is_empty() {
+        return None;
+    }
+    let leading_ws = raw.chars().take_while(|ch| ch.is_whitespace()).count();
+    let trailing_ws = raw
+        .chars()
+        .rev()
+        .take_while(|ch| ch.is_whitespace())
+        .count();
+    let (candidate_raw, trim_left, trim_right) = trim_token(trimmed_ws);
+    let candidate_raw = candidate_raw.trim_matches(|ch| matches!(ch, '`' | '\'' | '"'));
+    if candidate_raw.is_empty() || candidate_raw.chars().any(char::is_control) {
+        return None;
+    }
+    let (without_frag, frag_pos) = match candidate_raw.split_once('#') {
+        Some((before, frag)) => (before, parse_line_fragment(frag)),
+        None => (candidate_raw, None),
+    };
+    let (rel_path, diag_line, diag_col) = split_diagnostic_position(without_frag);
+    let rel_path = rel_path.trim();
+    if rel_path.is_empty()
+        || matches!(rel_path, "." | ".." | "./" | "../" | "/")
+        || rel_path.starts_with('/')
+        || rel_path.starts_with("~/")
+    {
+        return None;
+    }
+    let has_slash = rel_path.contains('/');
+    let has_ext = Path::new(rel_path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| !ext.is_empty() && ext.len() <= 16);
+    if !has_slash && !has_ext {
+        return None;
+    }
+
+    let resolved = {
+        let direct = cwd.join(rel_path);
+        if direct.exists() {
+            Some(direct)
+        } else if allow_space_underscore_fallback && rel_path.contains(' ') {
+            let underscored = cwd.join(rel_path.replace(' ', "_"));
+            underscored.exists().then_some(underscored)
+        } else {
+            None
+        }
+    }?;
+    let final_path = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+    let path_str = final_path.to_str()?.to_owned();
+
+    let start_index = slice_start
+        .saturating_add(leading_ws)
+        .saturating_add(trim_left)
+        .min(slice_end.saturating_sub(1));
+    let end_index = slice_end
+        .saturating_sub(trailing_ws)
+        .saturating_sub(trim_right)
+        .max(start_index + 1)
+        .min(cells.len());
+    let start = cells.get(start_index)?.start_col;
+    let last = cells.get(end_index.checked_sub(1)?)?;
+    let end = last.start_col.saturating_add(last.width.max(1));
+    Some(TerminalLink {
+        target: LinkTarget::LocalPath {
+            path: path_str,
+            line: diag_line.or_else(|| frag_pos.map(|(l, _)| l)),
+            column: diag_col.or_else(|| frag_pos.and_then(|(_, c)| c)),
+        },
+        span: GridSpan {
+            start_col: start,
+            end_col: end,
+        },
+    })
 }
 
 fn percent_decode_utf8(raw: &str) -> Option<String> {

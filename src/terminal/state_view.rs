@@ -140,12 +140,24 @@ impl TerminalState {
         Some((point.0.min(last_column), line.0))
     }
 
-    pub fn link_at_visual(
+    /// 终端输出与滚动状态指纹，用于悬停链接探测去重（内容或视口未变时免重复探测）。
+    pub fn visual_link_epoch(&self) -> (u64, usize) {
+        let display_offset = self
+            .term
+            .as_ref()
+            .map(|term| term.grid().display_offset())
+            .unwrap_or(0);
+        (self.api_output_cursor, display_offset)
+    }
+
+    /// 持锁期间只提取内存网格与进程 PID，不执行 `/proc` 读链或磁盘 `stat`，
+    /// 由调用方释放终端互斥锁后再调用 [`resolve_visual_link_probe`] 完成解析。
+    pub fn probe_link_at_visual(
         &self,
         visual_row: usize,
         column: usize,
         allow_local_paths: bool,
-    ) -> Option<crate::terminal_links::TerminalLink> {
+    ) -> Option<VisualLinkProbe> {
         let term = self.term.as_ref()?;
         let grid = term.grid();
         let clicked_line = self.visual_row_to_grid_line(visual_row)?;
@@ -172,7 +184,22 @@ impl TerminalState {
             last_line += 1;
         }
 
+        // 点击宽字符（中文等）右半格时，回退到主字符列读取 OSC 8 链接与下划线属性。
+        let mut resolved_col = column;
+        if grid[clicked_line][Column(resolved_col)]
+            .flags
+            .contains(Flags::WIDE_CHAR_SPACER)
+            && resolved_col > 0
+        {
+            resolved_col -= 1;
+        }
+        let clicked = &grid[clicked_line][Column(resolved_col)];
+        let explicit_osc8 = clicked.hyperlink();
+        let osc8_uri = explicit_osc8.as_ref().map(|link| link.uri());
+
         let mut cells = Vec::new();
+        let mut cell_underlined = Vec::new();
+        let mut cell_matches_osc8 = Vec::new();
         for line_index in first_line..=last_line {
             let logical_offset = (line_index - first_line) as usize * grid.columns();
             for col in 0..grid.columns() {
@@ -192,17 +219,130 @@ impl TerminalState {
                         1
                     },
                 });
+                if allow_local_paths {
+                    cell_underlined.push(cell.flags.intersects(Flags::ALL_UNDERLINES));
+                }
+                if let Some(target_uri) = osc8_uri {
+                    cell_matches_osc8.push(
+                        cell.hyperlink()
+                            .is_some_and(|link| link.uri() == target_uri),
+                    );
+                }
             }
         }
-        let clicked = &grid[clicked_line][Column(column)];
-        let explicit_osc8 = clicked.hyperlink();
-        crate::terminal_links::link_at(
+        let logical_point_col =
+            (clicked_line.0 - first_line) as usize * grid.columns() + resolved_col;
+        let point_index = cells.iter().position(|cell| {
+            logical_point_col >= cell.start_col
+                && logical_point_col < cell.start_col.saturating_add(cell.width.max(1))
+        });
+
+        // 1) 优先处理显式 OSC 8：仅当 OSC 8 URI 本身通过校验时，才把 span 扩展到同一 URI 的连续范围，
+        //    避免被拒绝的 OSC 8（如 SSH 下的 file://）覆盖后续纯文本 URL 的 span。
+        if let Some(uri) = osc8_uri {
+            if let Some(mut link) = crate::terminal_links::osc8_link_at(
+                &cells,
+                logical_point_col,
+                uri,
+                allow_local_paths,
+            ) {
+                if let Some(idx) = point_index {
+                    if cell_matches_osc8.get(idx).copied().unwrap_or(false) {
+                        let mut start_idx = idx;
+                        while start_idx > 0 && cell_matches_osc8[start_idx - 1] {
+                            start_idx -= 1;
+                        }
+                        let mut end_idx = idx + 1;
+                        while end_idx < cell_matches_osc8.len() && cell_matches_osc8[end_idx] {
+                            end_idx += 1;
+                        }
+                        if let (Some(first_cell), Some(last_cell)) =
+                            (cells.get(start_idx), cells.get(end_idx - 1))
+                        {
+                            link.span = crate::terminal_links::GridSpan {
+                                start_col: first_cell.start_col,
+                                end_col: last_cell.start_col.saturating_add(last_cell.width.max(1)),
+                            };
+                        }
+                    }
+                }
+                return Some(VisualLinkProbe::Direct(link));
+            }
+        }
+
+        // 2) 纯文本 HTTP(S) / file:// / 绝对路径（纯内存解析，无系统调用）。
+        if let Some(link) = crate::terminal_links::link_at(
             &cells,
-            (clicked_line.0 - first_line) as usize * grid.columns() + column,
-            explicit_osc8.as_ref().map(|link| link.uri()),
+            logical_point_col,
+            None,
             allow_local_paths,
             false,
-        )
+        ) {
+            return Some(VisualLinkProbe::Direct(link));
+        }
+
+        // 3) 本地终端相对路径/裸文件名候选：仅收集 PID 与下划线片段，把磁盘探测推迟到解锁后。
+        if allow_local_paths {
+            let underlined_span = point_index.and_then(|idx| {
+                if !cell_underlined.get(idx).copied().unwrap_or(false) {
+                    return None;
+                }
+                let mut start_idx = idx;
+                while start_idx > 0 && cell_underlined[start_idx - 1] {
+                    start_idx -= 1;
+                }
+                let mut end_idx = idx + 1;
+                while end_idx < cell_underlined.len() && cell_underlined[end_idx] {
+                    end_idx += 1;
+                }
+                Some((start_idx, end_idx))
+            });
+            let (foreground_pid, shell_pid) = self.local_cwd_candidate_pids();
+            if foreground_pid.is_some() || shell_pid.is_some() {
+                return Some(VisualLinkProbe::RelativeCandidate {
+                    cells,
+                    logical_point_col,
+                    underlined_span,
+                    foreground_pid,
+                    shell_pid,
+                });
+            }
+        }
+        None
+    }
+
+    pub fn link_at_visual(
+        &self,
+        visual_row: usize,
+        column: usize,
+        allow_local_paths: bool,
+    ) -> Option<crate::terminal_links::TerminalLink> {
+        let probe = self.probe_link_at_visual(visual_row, column, allow_local_paths)?;
+        resolve_visual_link_probe(probe)
+    }
+
+    fn local_cwd_candidate_pids(&self) -> (Option<u32>, Option<u32>) {
+        #[cfg(target_os = "linux")]
+        {
+            let foreground_pid = self
+                .pty_master
+                .as_ref()
+                .and_then(|master| master.as_raw_fd())
+                .and_then(|fd| {
+                    // SAFETY: fd 属于仍然存活的 PTY master。
+                    let pgid = unsafe { libc::tcgetpgrp(fd) };
+                    (pgid > 0).then_some(pgid as u32)
+                });
+            let shell_pid = self
+                .local_child
+                .as_ref()
+                .and_then(|child| child.process_id());
+            (foreground_pid, shell_pid)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            (None, None)
+        }
     }
 
     /// Scroll the display so `line` (absolute Line.0) is visible.
@@ -734,5 +874,61 @@ impl TerminalState {
             ansi,
             text,
         })
+    }
+}
+
+pub enum VisualLinkProbe {
+    Direct(crate::terminal_links::TerminalLink),
+    RelativeCandidate {
+        cells: Vec<crate::terminal_links::LinkCell>,
+        logical_point_col: usize,
+        underlined_span: Option<(usize, usize)>,
+        foreground_pid: Option<u32>,
+        shell_pid: Option<u32>,
+    },
+}
+
+/// 在已释放终端锁的情况下完成相对路径/裸文件名候选的目录解析与存在性校验。
+pub fn resolve_visual_link_probe(
+    probe: VisualLinkProbe,
+) -> Option<crate::terminal_links::TerminalLink> {
+    match probe {
+        VisualLinkProbe::Direct(link) => Some(link),
+        VisualLinkProbe::RelativeCandidate {
+            cells,
+            logical_point_col,
+            underlined_span,
+            foreground_pid,
+            shell_pid,
+        } => {
+            #[cfg(target_os = "linux")]
+            {
+                let cwd = foreground_pid
+                    .and_then(|pid| std::fs::read_link(format!("/proc/{pid}/cwd")).ok())
+                    .filter(|cwd| cwd.is_dir())
+                    .or_else(|| {
+                        shell_pid
+                            .and_then(|pid| std::fs::read_link(format!("/proc/{pid}/cwd")).ok())
+                            .filter(|cwd| cwd.is_dir())
+                    })?;
+                crate::terminal_links::resolve_local_relative_link(
+                    &cells,
+                    logical_point_col,
+                    underlined_span,
+                    &cwd,
+                )
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (
+                    cells,
+                    logical_point_col,
+                    underlined_span,
+                    foreground_pid,
+                    shell_pid,
+                );
+                None
+            }
+        }
     }
 }

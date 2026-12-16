@@ -606,6 +606,31 @@ impl App {
 
             WindowEvent::ModifiersChanged(mods) => {
                 self.modifiers = mods;
+                if !terminal_input_blocked(settings_panel_visible, has_blocking_dialog)
+                    && self.dragged_split.is_none()
+                    && self.left_mouse_gesture.is_none()
+                {
+                    if let Some(pane_id) =
+                        self.pane_id_at(self.mouse_position.0, self.mouse_position.1)
+                    {
+                        let hover_hit = terminal_link_modifier_active(self.modifiers.state())
+                            && self
+                                .pixel_to_cell_for_pane(
+                                    &pane_id,
+                                    self.mouse_position.0,
+                                    self.mouse_position.1,
+                                )
+                                .is_some_and(|cell| self.has_terminal_link_hover(&pane_id, cell));
+                        let cursor = if hover_hit {
+                            CursorIcon::Pointer
+                        } else {
+                            self.default_non_link_cursor_at(self.mouse_position)
+                        };
+                        if let Some(window) = &self.window {
+                            window.set_cursor(cursor);
+                        }
+                    }
+                }
             }
 
             WindowEvent::Focused(focused) => {
@@ -723,20 +748,25 @@ impl App {
                         if !terminal_link_modifier_active(self.modifiers.state()) {
                             return;
                         }
-                        let current = gesture_pane_id.as_deref().and_then(|pane_id| {
-                            self.pixel_to_cell_for_pane(
-                                pane_id,
-                                self.mouse_position.0,
-                                self.mouse_position.1,
-                            )
-                        });
-                        if current
-                            .and_then(|cell| self.terminal_link_at_cell(cell))
-                            .as_ref()
-                            == Some(&pending)
-                        {
-                            if let Err(error) = self.activate_terminal_link(&pending.1) {
-                                log::warn!("{error}");
+                        let current = gesture_pane_id
+                            .as_deref()
+                            .filter(|pane_id| hovered_pane_id.as_deref() == Some(*pane_id))
+                            .and_then(|pane_id| {
+                                self.pixel_to_cell_for_pane(
+                                    pane_id,
+                                    self.mouse_position.0,
+                                    self.mouse_position.1,
+                                )
+                                .and_then(|cell| self.terminal_link_at_cell(pane_id, cell))
+                            });
+                        if let Some((cur_tab, cur_pane, cur_link)) = current {
+                            if cur_tab == pending.0
+                                && cur_pane == pending.1
+                                && cur_link.target == pending.2.target
+                            {
+                                if let Err(error) = self.activate_terminal_link(&pending.2) {
+                                    log::warn!("{error}");
+                                }
                             }
                         }
                         return;
@@ -785,7 +815,7 @@ impl App {
                         if terminal_link_modifier_active(self.modifiers.state()) {
                             self.cancel_left_mouse_gesture();
                             self.left_mouse_pane_id = Some(pane_id.clone());
-                            self.pending_terminal_link = self.terminal_link_at_cell(cell);
+                            self.pending_terminal_link = self.terminal_link_at_cell(&pane_id, cell);
                             return;
                         }
                         self.cancel_left_mouse_gesture();

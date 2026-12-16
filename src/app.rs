@@ -107,7 +107,8 @@ pub(super) struct App {
     font_zoom_remainder: f32,
     selection_auto_scroll_lines: i32,
     selection_auto_scroll_at: Instant,
-    pending_terminal_link: Option<(String, terminal_links::TerminalLink)>,
+    pending_terminal_link: Option<(String, String, terminal_links::TerminalLink)>,
+    hovered_link_cache: Option<(String, String, (usize, usize), (u64, usize), bool)>,
     clipboard: Option<arboard::Clipboard>,
     // Click detection
     last_click_time: Instant,
@@ -347,6 +348,7 @@ impl App {
             selection_auto_scroll_lines: 0,
             selection_auto_scroll_at: Instant::now(),
             pending_terminal_link: None,
+            hovered_link_cache: None,
             clipboard: arboard::Clipboard::new().ok(),
             last_click_time: Instant::now() - std::time::Duration::from_secs(10),
             last_click_pos: (0, 0),

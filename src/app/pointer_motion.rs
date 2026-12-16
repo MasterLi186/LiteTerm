@@ -60,45 +60,24 @@ impl App {
             let cell = target_pane_id
                 .as_deref()
                 .and_then(|pane_id| self.pixel_to_cell_for_pane(pane_id, position.x, position.y));
-            if terminal_link_modifier_active(self.modifiers.state()) {
-                let cursor =
-                    if hovered_pane_id
-                        .as_deref()
-                        .zip(cell)
-                        .is_some_and(|(pane_id, cell)| {
-                            self.tab_manager
-                                .active()
-                                .is_some_and(|tab| tab.active_pane_id() == pane_id)
-                                && self.terminal_link_at_cell(cell).is_some()
-                        })
-                    {
-                        CursorIcon::Pointer
-                    } else {
-                        CursorIcon::Default
-                    };
+            if terminal_link_modifier_active(self.modifiers.state())
+                && self.left_mouse_gesture.is_none()
+            {
+                let hover_hit = hovered_pane_id.as_deref().is_some_and(|pane_id| {
+                    self.pixel_to_cell_for_pane(pane_id, position.x, position.y)
+                        .is_some_and(|hover_cell| self.has_terminal_link_hover(pane_id, hover_cell))
+                });
+                let cursor = if hover_hit {
+                    CursorIcon::Pointer
+                } else {
+                    self.default_non_link_cursor_at((position.x, position.y))
+                };
                 if let Some(window) = &self.window {
                     window.set_cursor(cursor);
                 }
             } else if self.dragged_split.is_none() {
                 if let Some(window) = &self.window {
-                    let resize_cursor = self
-                        .window_resize_direction_at((position.x, position.y))
-                        .map(CursorIcon::from);
-                    let divider_cursor = self
-                        .pane_layout
-                        .divider_at(physical_to_egui_position(
-                            (position.x, position.y),
-                            self.pixels_per_point(),
-                        ))
-                        .map(|divider| match divider.direction {
-                            SplitDirection::Horizontal => CursorIcon::RowResize,
-                            SplitDirection::Vertical => CursorIcon::ColResize,
-                        });
-                    window.set_cursor(
-                        resize_cursor
-                            .or(divider_cursor)
-                            .unwrap_or(CursorIcon::Default),
-                    );
+                    window.set_cursor(self.default_non_link_cursor_at((position.x, position.y)));
                 }
             }
             match (self.left_mouse_gesture, target_pane_id.as_deref(), cell) {

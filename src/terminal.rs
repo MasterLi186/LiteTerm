@@ -1005,6 +1005,7 @@ mod read_loop;
 mod state_completion;
 mod state_lifecycle;
 mod state_view;
+pub use state_view::resolve_visual_link_probe;
 
 #[cfg(test)]
 pub use read_loop::read_loop;

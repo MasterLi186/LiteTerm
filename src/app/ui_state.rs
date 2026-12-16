@@ -649,16 +649,65 @@ impl App {
 
     pub(super) fn terminal_link_at_cell(
         &self,
+        pane_id: &str,
         cell: (usize, usize),
-    ) -> Option<(String, terminal_links::TerminalLink)> {
+    ) -> Option<(String, String, terminal_links::TerminalLink)> {
         let tab = self.tab_manager.active()?;
+        let tab_id = tab.id.clone();
         let allow_local_paths = matches!(tab.tab_type, TabType::Local { .. });
-        let link = tab
-            .terminal
-            .lock()
-            .ok()?
-            .link_at_visual(cell.1, cell.0, allow_local_paths)?;
-        Some((tab.id.clone(), link))
+        let pane = tab.pane(pane_id)?;
+        let probe = {
+            let guard = pane.terminal.lock().ok()?;
+            guard.probe_link_at_visual(cell.1, cell.0, allow_local_paths)?
+        };
+        let link = terminal::resolve_visual_link_probe(probe)?;
+        Some((tab_id, pane_id.to_owned(), link))
+    }
+
+    /// 带单元格/输出指纹缓存的悬停链接检测，避免 Ctrl 按住时每像素重复探测磁盘或锁竞争。
+    pub(super) fn has_terminal_link_hover(&mut self, pane_id: &str, cell: (usize, usize)) -> bool {
+        let Some(tab) = self.tab_manager.active() else {
+            return false;
+        };
+        let tab_id = tab.id.clone();
+        let allow_local_paths = matches!(tab.tab_type, TabType::Local { .. });
+        let Some(pane) = tab.pane(pane_id) else {
+            return false;
+        };
+        let (epoch, probe) = {
+            let Ok(guard) = pane.terminal.lock() else {
+                return false;
+            };
+            let epoch = guard.visual_link_epoch();
+            if let Some((c_tab, c_pane, c_cell, c_epoch, c_hit)) = &self.hovered_link_cache {
+                if *c_tab == tab_id && *c_pane == pane_id && *c_cell == cell && *c_epoch == epoch {
+                    return *c_hit;
+                }
+            }
+            let probe = guard.probe_link_at_visual(cell.1, cell.0, allow_local_paths);
+            (epoch, probe)
+        };
+        let hit = probe
+            .and_then(terminal::resolve_visual_link_probe)
+            .is_some();
+        self.hovered_link_cache = Some((tab_id, pane_id.to_owned(), cell, epoch, hit));
+        hit
+    }
+
+    pub(super) fn default_non_link_cursor_at(&self, position: (f64, f64)) -> CursorIcon {
+        let resize_cursor = self
+            .window_resize_direction_at(position)
+            .map(CursorIcon::from);
+        let divider_cursor = self
+            .pane_layout
+            .divider_at(physical_to_egui_position(position, self.pixels_per_point()))
+            .map(|divider| match divider.direction {
+                SplitDirection::Horizontal => CursorIcon::RowResize,
+                SplitDirection::Vertical => CursorIcon::ColResize,
+            });
+        resize_cursor
+            .or(divider_cursor)
+            .unwrap_or(CursorIcon::Default)
     }
 
     pub(super) fn activate_terminal_link(
@@ -952,21 +1001,37 @@ fn is_macos_bundle(path: &std::path::Path) -> bool {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn open_url_platform(url: &str) -> Result<(), String> {
-    std::process::Command::new("xdg-open")
-        .arg(url)
+fn spawn_xdg_open(target: &std::ffi::OsStr) -> Result<(), String> {
+    let mut child = std::process::Command::new("xdg-open")
+        .arg(target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("打开链接失败：{error}"))
+        .map_err(|error| format!("打开链接失败：{error}"))?;
+    let label = target.to_string_lossy().into_owned();
+    let _ = std::thread::Builder::new()
+        .name("liteterm-xdg-open".into())
+        .spawn(move || match child.wait() {
+            Ok(status) if !status.success() => {
+                log::warn!("xdg-open 打开 {label} 退出状态异常：{status}");
+            }
+            Err(error) => {
+                log::warn!("等待 xdg-open ({label}) 失败：{error}");
+            }
+            Ok(_) => {}
+        });
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn open_url_platform(url: &str) -> Result<(), String> {
+    spawn_xdg_open(std::ffi::OsStr::new(url))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn open_local_path(path: &std::path::Path) -> Result<(), String> {
-    std::process::Command::new("xdg-open")
-        .arg(path)
-        .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("打开链接失败：{error}"))
+    spawn_xdg_open(path.as_os_str())
 }
 
 #[cfg(target_os = "macos")]
