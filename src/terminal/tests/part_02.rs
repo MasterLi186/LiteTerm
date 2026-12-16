@@ -556,6 +556,8 @@
         let terminal_reply_sink = Arc::new(Mutex::new(TerminalReplySink::default()));
         let listener = Listener {
             terminal_reply_sink: Arc::clone(&terminal_reply_sink),
+            title_sink: Arc::new(Mutex::new(None)),
+            clipboard_sink: Arc::new(Mutex::new(None)),
         };
 
         listener.send_event(Event::PtyWrite("reply".to_owned()));
@@ -568,6 +570,8 @@
         let terminal_reply_sink = Arc::new(Mutex::new(TerminalReplySink::default()));
         let listener = Listener {
             terminal_reply_sink: Arc::clone(&terminal_reply_sink),
+            title_sink: Arc::new(Mutex::new(None)),
+            clipboard_sink: Arc::new(Mutex::new(None)),
         };
 
         for _ in 0..MAX_PENDING_TERMINAL_REPLIES + 8 {
@@ -600,6 +604,8 @@
         let terminal_reply_sink = Arc::new(Mutex::new(TerminalReplySink::default()));
         let listener = Listener {
             terminal_reply_sink: Arc::clone(&terminal_reply_sink),
+            title_sink: Arc::new(Mutex::new(None)),
+            clipboard_sink: Arc::new(Mutex::new(None)),
         };
 
         listener.send_event(Event::Bell);

@@ -2196,3 +2196,160 @@ fn parse_skill_frontmatter(raw: &str) -> (Option<String>, Option<String>) {
     }
     (name, desc)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_conversation_id_and_prompt_reject_unsafe_inputs() {
+        assert!(validate_conversation_id("6e256a00-0c5e-4db8-a1fc-3fe82b2f87bb").is_ok());
+        assert!(validate_conversation_id("-leading-dash").is_err());
+        assert!(validate_conversation_id("../escape").is_err());
+        assert!(validate_conversation_id("").is_err());
+
+        assert!(validate_prompt("正常消息").is_ok());
+        assert!(validate_prompt("   ").is_err());
+        assert!(validate_prompt("hello\0world").is_err());
+    }
+
+    #[test]
+    fn extract_image_paths_from_prompt_strips_wrappers_and_caps_at_eight() {
+        let prompt = "请看 @'/tmp/a.png', \"/tmp/b.JPG\" (/tmp/a.png) `/tmp/c.webp` \
+                      /tmp/d.gif /tmp/e.bmp /tmp/f.jpeg /tmp/g.png /tmp/h.png /tmp/i.png /tmp/not_img.txt";
+        let paths = extract_image_paths_from_prompt(prompt);
+        assert_eq!(paths.len(), 8);
+        assert_eq!(paths[0], "/tmp/a.png");
+        assert_eq!(paths[1], "/tmp/b.JPG");
+        assert_eq!(paths[2], "/tmp/c.webp");
+        assert!(!paths.iter().any(|p| p.ends_with(".txt")));
+    }
+
+    #[test]
+    fn oversized_jsonl_line_skips_cleanly_and_preserves_monotonic_order() {
+        let line0 = "{\"step_index\":0,\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"<USER_REQUEST>第一轮</USER_REQUEST>\"}\n";
+        let huge_payload = "A".repeat(40 * 1024);
+        let line1 = format!(
+            "{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"{huge_payload}\"}}\n"
+        );
+        let line2 = "{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"第三轮回复\"}\n";
+        let mut full = Vec::new();
+        full.extend_from_slice(line0.as_bytes());
+        let off1 = full.len() as u64;
+        full.extend_from_slice(line1.as_bytes());
+        let off2 = full.len() as u64;
+        full.extend_from_slice(line2.as_bytes());
+        let file_size = full.len() as u64;
+
+        let read_slice = |offset: u64, len: usize| -> Result<Vec<u8>, String> {
+            let start = offset as usize;
+            let end = (start + len).min(full.len());
+            Ok(full[start..end].to_vec())
+        };
+
+        // 1) 读取 line0
+        let r0 = read_transcript_with_reader(
+            "tab-test",
+            AgentProvider::Agy,
+            "conv-1",
+            off1,
+            Some(0),
+            None,
+            16 * 1024,
+            read_slice,
+        )
+        .unwrap();
+        assert_eq!(r0.events.len(), 1);
+        assert_eq!(r0.events[0].step_index, 0);
+        assert_eq!(r0.next_offset, off1);
+
+        // 2) since_offset 命中超长 line1（40 KiB > max_bytes 16 KiB）：必须跳过整行并推进到 off2
+        let r1 = read_transcript_with_reader(
+            "tab-test",
+            AgentProvider::Agy,
+            "conv-1",
+            file_size,
+            Some(off1),
+            None,
+            16 * 1024,
+            read_slice,
+        )
+        .unwrap();
+        assert_eq!(r1.next_offset, off2);
+        assert_eq!(r1.events.len(), 1);
+        assert_eq!(r1.events[0].kind, "system");
+        assert_eq!(r1.events[0].step_index, off1);
+
+        // 3) 继续读取 line2：其 step_index (= off2) 严格大于超长提示 (= off1) 且不覆盖 step 0
+        let r2 = read_transcript_with_reader(
+            "tab-test",
+            AgentProvider::Agy,
+            "conv-1",
+            file_size,
+            Some(r1.next_offset),
+            None,
+            16 * 1024,
+            read_slice,
+        )
+        .unwrap();
+        assert_eq!(r2.events.len(), 1);
+        assert_eq!(r2.events[0].step_index, off2);
+        assert!(r0.events[0].step_index < r1.events[0].step_index);
+        assert!(r1.events[0].step_index < r2.events[0].step_index);
+
+        // 4) before_offset 从 off2 往前跨越超长 line1：start_offset 必须严格递减至 off1
+        let rb = read_transcript_with_reader(
+            "tab-test",
+            AgentProvider::Agy,
+            "conv-1",
+            file_size,
+            None,
+            Some(off2),
+            16 * 1024,
+            read_slice,
+        )
+        .unwrap();
+        assert!(rb.start_offset < off2);
+        assert_eq!(rb.start_offset, off1);
+    }
+
+    #[test]
+    fn codex_multibyte_utf8_filename_does_not_panic() {
+        assert_eq!(
+            providers::extract_codex_uuid_from_filename(
+                "中文测试超长文件名没有合法标识符一二三四五六七八九十.jsonl"
+            ),
+            None
+        );
+        assert_eq!(
+            providers::extract_codex_uuid_from_filename(
+                "rollout-2026-12-16-019b1234-5678-7abc-8def-1234567890ab.jsonl"
+            )
+            .as_deref(),
+            Some("019b1234-5678-7abc-8def-1234567890ab")
+        );
+    }
+
+    #[test]
+    fn run_manager_isolates_runs_by_tab_id() {
+        let mgr = AgyRunManager {
+            runs: Mutex::new(HashMap::new()),
+        };
+        let c1 = mgr
+            .reserve_run("tab-1", AgentProvider::Agy, "same-conv")
+            .expect("tab-1 should reserve");
+        // 同一个 conversation_id 在不同 tab 下不应互斥
+        let c2 = mgr
+            .reserve_run("tab-2", AgentProvider::Agy, "same-conv")
+            .expect("tab-2 should reserve independently");
+        // 同一个 tab 重复提交必须被拒
+        assert!(mgr
+            .reserve_run("tab-1", AgentProvider::Agy, "same-conv")
+            .is_err());
+        assert!(mgr.cancel("tab-1", AgentProvider::Agy, "same-conv"));
+        assert!(c1.load(Ordering::SeqCst));
+        assert!(!c2.load(Ordering::SeqCst));
+        mgr.finish_run("tab-1", AgentProvider::Agy, "same-conv", &c1, None);
+        mgr.finish_run("tab-2", AgentProvider::Agy, "same-conv", &c2, None);
+    }
+}

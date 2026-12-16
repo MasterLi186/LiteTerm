@@ -279,7 +279,14 @@ fn real_ssh_bash_bootstrap_and_local_io_shutdown() {
         x11_trusted: false,
     };
     let session = CompletionSessionKey::new_for_test(1, "abcdef12");
-    let handle = connect(&params, 80, 24, Some(session)).unwrap();
+    let handle = connect(
+        &params,
+        80,
+        24,
+        Some(session),
+        super::DEFAULT_KEEPALIVE_INTERVAL_SECS,
+    )
+    .unwrap();
     assert!(
         handle.bash_runtime.is_some(),
         "fixture login shell must be Bash"

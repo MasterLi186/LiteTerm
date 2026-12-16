@@ -89,6 +89,7 @@
                 receiver,
             ),
             move |event| captured_events.lock().unwrap().push(event),
+            |_| {},
         );
 
         let text = terminal
@@ -182,6 +183,7 @@
                 receiver,
             ),
             |_| {},
+            |_| {},
         );
 
         assert_eq!(&*visible.lock().unwrap(), prompt);
@@ -274,6 +276,7 @@
                     );
                 }
             },
+            |_| {},
         );
 
         let text = terminal
@@ -337,6 +340,7 @@
                 }
                 _ => {}
             },
+            |_| {},
         );
 
         let text = terminal

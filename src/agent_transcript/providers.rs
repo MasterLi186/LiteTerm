@@ -609,7 +609,7 @@ fn parse_codex_history_map(bytes: &[u8]) -> HashMap<String, (String, u64)> {
     map
 }
 
-fn extract_codex_uuid_from_filename(fname: &str) -> Option<String> {
+pub(super) fn extract_codex_uuid_from_filename(fname: &str) -> Option<String> {
     let stem = fname.strip_suffix(".jsonl")?;
     // rollout-2026-12-16T13-42-25-<uuid(36 chars)>
     if stem.len() >= 36 {

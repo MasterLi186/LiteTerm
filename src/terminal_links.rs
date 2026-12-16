@@ -691,4 +691,172 @@ mod tests {
             );
         }
     }
+
+    fn wide_cells(text: &str) -> Vec<LinkCell> {
+        let mut column = 0;
+        text.chars()
+            .map(|ch| {
+                let width = if ch.is_ascii() { 1 } else { 2 };
+                let cell = LinkCell {
+                    ch,
+                    start_col: column,
+                    width,
+                };
+                column += width;
+                cell
+            })
+            .collect()
+    }
+
+    #[test]
+    fn http_url_stops_before_cjk_punctuation_and_prose() {
+        let line = wide_cells(
+            "产物已发布至 http://192.168.110.81:5550/files/tool/csbuildos/14_20261216/），正在等待 Spec Review",
+        );
+        let url_col = line
+            .iter()
+            .find(|cell| cell.ch == 'h')
+            .expect("url start")
+            .start_col
+            + 10;
+        let link = link_at(&line, url_col, None, true, false).expect("should match http url");
+        assert_eq!(
+            link.target,
+            LinkTarget::Url("http://192.168.110.81:5550/files/tool/csbuildos/14_20261216/".into())
+        );
+
+        let ascii_paren_cjk = wide_cells("(http://192.168.110.81:5550/a),正在等待");
+        let link2 = link_at(&ascii_paren_cjk, 5, None, true, false).expect("should match url");
+        assert_eq!(
+            link2.target,
+            LinkTarget::Url("http://192.168.110.81:5550/a".into())
+        );
+
+        let backtick_cjk = wide_cells("`https://example.com/x`，见上");
+        let link3 = link_at(&backtick_cjk, 6, None, true, false).expect("should match url");
+        assert_eq!(
+            link3.target,
+            LinkTarget::Url("https://example.com/x".into())
+        );
+    }
+
+    #[test]
+    fn file_url_accepts_local_hostname_and_line_anchors() {
+        let anchored = cells("file:///tmp/demo.md#L12-L34");
+        assert_eq!(
+            link_at(&anchored, 5, None, true, false).unwrap().target,
+            LinkTarget::LocalPath {
+                path: "/tmp/demo.md".into(),
+                line: Some(12),
+                column: None,
+            }
+        );
+
+        let line_col = cells("file:///tmp/demo.md#L5:9");
+        assert_eq!(
+            link_at(&line_col, 5, None, true, false).unwrap().target,
+            LinkTarget::LocalPath {
+                path: "/tmp/demo.md".into(),
+                line: Some(5),
+                column: Some(9),
+            }
+        );
+
+        if let Some(host) = local_hostname() {
+            let local_host_url = format!("file://{host}/tmp/demo.md#L8");
+            assert_eq!(
+                link_at(&cells(&local_host_url), 5, None, true, false)
+                    .unwrap()
+                    .target,
+                LinkTarget::LocalPath {
+                    path: "/tmp/demo.md".into(),
+                    line: Some(8),
+                    column: None,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_local_relative_link_handles_glued_underlined_md_and_space_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let filename = "CR10_Android12_Mali_g21p0_源码编译期补丁集成操作指南.md";
+        let md_path = dir.path().join(filename);
+        std::fs::write(&md_path, "# guide\n").unwrap();
+        let sub_dir = dir.path().join("docs");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let sub_md = sub_dir.join("guide.md");
+        std::fs::write(&sub_md, "# sub\n").unwrap();
+
+        let expected = std::fs::canonicalize(&md_path)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let expected_sub = std::fs::canonicalize(&sub_md)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        // 1) 紧贴在残余白字「指南.md」右侧的下划线文件名（完全复现真实截图）
+        let prefix = "指南.md";
+        let glued = format!("{prefix}{filename}");
+        let line = wide_cells(&glued);
+        let u_start = prefix.chars().count();
+        let u_end = line.len();
+        let click_col = line[u_start + 5].start_col;
+        let resolved =
+            resolve_local_relative_link(&line, click_col, Some((u_start, u_end)), dir.path())
+                .expect("glued underlined md should resolve");
+        assert_eq!(
+            resolved.target,
+            LinkTarget::LocalPath {
+                path: expected.clone(),
+                line: None,
+                column: None,
+            }
+        );
+
+        // 2) 下划线被渲染为空格时的回退解析
+        let spaced = filename.replace('_', " ");
+        let spaced_line = wide_cells(&format!("{prefix}{spaced}"));
+        let spaced_click = spaced_line[u_start + 5].start_col;
+        let resolved_spaced = resolve_local_relative_link(
+            &spaced_line,
+            spaced_click,
+            Some((u_start, spaced_line.len())),
+            dir.path(),
+        )
+        .expect("space-substituted underlined md should resolve");
+        assert_eq!(
+            resolved_spaced.target,
+            LinkTarget::LocalPath {
+                path: expected,
+                line: None,
+                column: None,
+            }
+        );
+
+        // 3) 常规相对路径带行号（无下划线）
+        let rel_line = wide_cells("查看 docs/guide.md:12 内容");
+        let rel_col = rel_line
+            .iter()
+            .find(|c| c.ch == 'd')
+            .expect("docs start")
+            .start_col
+            + 2;
+        let resolved_rel = resolve_local_relative_link(&rel_line, rel_col, None, dir.path())
+            .expect("relative docs/guide.md:12 should resolve");
+        assert_eq!(
+            resolved_rel.target,
+            LinkTarget::LocalPath {
+                path: expected_sub,
+                line: Some(12),
+                column: None,
+            }
+        );
+
+        // 4) 普通正文词不误触
+        let prose = wide_cells("普通中文说明文字");
+        assert!(resolve_local_relative_link(&prose, 2, None, dir.path()).is_none());
+    }
 }
