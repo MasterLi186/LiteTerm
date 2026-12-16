@@ -1,8 +1,8 @@
 use super::*;
 use tokio::sync::broadcast;
 
-pub const DEFAULT_SNAPSHOT_HISTORY_LINES: usize = 500;
-pub const MAX_SNAPSHOT_HISTORY_LINES: usize = 2000;
+pub const DEFAULT_SNAPSHOT_HISTORY_LINES: usize = 1000;
+pub const MAX_SNAPSHOT_HISTORY_LINES: usize = 10_000;
 pub const STREAM_BROADCAST_CAPACITY: usize = 256;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -15,8 +15,16 @@ pub struct PaneSnapshot {
     pub alt_screen: bool,
     pub app_cursor: bool,
     pub bracketed_paste: bool,
+    #[serde(default)]
+    pub mouse_mode: bool,
+    #[serde(default)]
+    pub sgr_mouse: bool,
     pub stream_id: u64,
     pub cursor: u64,
+    #[serde(default)]
+    pub history_included: usize,
+    #[serde(default)]
+    pub history_total: usize,
     pub ansi: String,
     pub text: String,
 }

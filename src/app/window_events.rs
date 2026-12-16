@@ -564,6 +564,9 @@ impl App {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.resize(size.width, size.height);
                 }
+                if !was_minimized && !self.remote_resize_overrides.is_empty() {
+                    self.release_all_remote_resizes();
+                }
                 self.sync_terminal_size();
                 if was_minimized {
                     self.force_terminal_render = true;

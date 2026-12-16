@@ -371,6 +371,19 @@
       overscroll-behavior: contain;
     }
     #screen[hidden] { display: none; }
+    /* 流式模式开启时保留 #screen 在布局树内（位于不透明 #reader 下层），确保 xterm-helper-textarea
+       可被轻点直接聚焦弹起手机软键盘，无需强制改走底栏输入框。 */
+    main.reader-active #screen {
+      position: absolute;
+      inset: 0;
+      z-index: 0;
+      pointer-events: none;
+      overflow: hidden;
+    }
+    main.reader-active #reader {
+      position: relative;
+      z-index: 2;
+    }
     #screen-stage {
       min-width: 100%;
       overflow: hidden;
@@ -452,6 +465,18 @@
     #reader-text .rd-line {
       min-height: 1.5em;
     }
+    #reader-text .rd-cursor {
+      display: inline-block;
+      min-width: 0.6em;
+      background: var(--accent);
+      color: #0c0e13;
+      border-radius: 1px;
+      animation: rd-cursor-blink 1.1s steps(1, end) infinite;
+    }
+    @keyframes rd-cursor-blink {
+      0%, 60% { opacity: 1; }
+      61%, 100% { opacity: 0.35; }
+    }
     #jump-bottom {
       position: absolute;
       right: calc(12px + var(--safe-right));
@@ -480,6 +505,136 @@
       backdrop-filter: blur(6px);
     }
     #exit-immersive[hidden] { display: none; }
+    #screen-load-more {
+      position: absolute;
+      top: calc(8px + var(--safe-top));
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 13;
+      background: rgba(27, 30, 38, 0.92);
+      border: 1px solid rgba(224, 164, 90, 0.72);
+      color: var(--accent);
+      border-radius: 999px;
+      padding: 4px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+    }
+    #screen-load-more[hidden] { display: none; }
+    #alt-tui-banner {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      z-index: 11;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 5px calc(8px + var(--safe-right)) 5px calc(8px + var(--safe-left));
+      background: rgba(43, 35, 22, 0.94);
+      border-bottom: 1px solid #5a4626;
+      color: #f4d39e;
+      font-size: 11.5px;
+    }
+    #alt-tui-banner[hidden] { display: none; }
+    #alt-tui-banner span {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    #alt-tui-actions {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex: 0 0 auto;
+    }
+    #alt-tui-actions button {
+      padding: 2px 8px;
+      font-size: 11.5px;
+      min-height: 26px;
+    }
+    #alt-sync-pty {
+      background: var(--accent);
+      color: #1b140a;
+      border: 0;
+      font-weight: 600;
+    }
+    #reader-load-more[hidden] { display: none; }
+    #reader-load-more {
+      border-color: rgba(224, 164, 90, 0.65);
+      color: var(--accent);
+    }
+    #copy-sheet {
+      position: absolute;
+      inset: 0;
+      z-index: 18;
+      display: flex;
+      flex-direction: column;
+      background: #0c0e13;
+    }
+    #copy-sheet[hidden] { display: none; }
+    #copy-sheet-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      padding: 6px calc(10px + var(--safe-right)) 6px calc(10px + var(--safe-left));
+      border-bottom: 1px solid #5a4626;
+      background: #1d1912;
+      font-size: 12px;
+      color: #f4d39e;
+    }
+    #copy-sheet-info {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    #copy-sheet-actions {
+      display: flex;
+      gap: 6px;
+      flex: 0 0 auto;
+    }
+    #copy-sheet-actions button {
+      padding: 4px 9px;
+      font-size: 12px;
+      min-height: 30px;
+    }
+    #copy-sheet-selected {
+      background: var(--accent);
+      color: #1b140a;
+      border: 0;
+      font-weight: 600;
+    }
+    #copy-sheet-text {
+      flex: 1;
+      min-height: 0;
+      margin: 0;
+      padding: 10px calc(10px + var(--safe-right)) 28px calc(10px + var(--safe-left));
+      overflow: auto;
+      overscroll-behavior: contain;
+      -webkit-overflow-scrolling: touch;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+      font: 13.5px/1.55 "DejaVu Sans Mono", "Noto Sans Mono CJK SC", "Noto Sans Mono", monospace;
+      color: var(--text);
+      user-select: text;
+      -webkit-user-select: text;
+      -webkit-touch-callout: default;
+    }
+    #copy-sheet-text .rd-line {
+      min-height: 1.55em;
+    }
+    #copy-sheet-text .rd-line-focus {
+      background: rgba(224, 164, 90, 0.16);
+      border-radius: 3px;
+    }
 
     /* 底部交互区 */
     footer {
@@ -499,25 +654,16 @@
     #touch-dock[hidden] { display: none; }
     #aux-strip {
       display: flex;
-      align-items: center;
-      gap: 6px;
+      flex-direction: column;
+      gap: 4px;
       min-width: 0;
-    }
-    #aux-mode-switch {
-      flex: 0 0 auto;
-      padding: 4px 8px;
-      font-size: 12px;
-      min-height: 30px;
-      background: #1f242d;
-      color: var(--accent);
-      border-color: #463b2b;
-      white-space: nowrap;
     }
     #aux-tracks {
-      flex: 1;
-      min-width: 0;
       display: flex;
-      align-items: center;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 4px;
+      min-width: 0;
     }
     #keys, #tools { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
     #keys {
@@ -808,7 +954,7 @@
       font-size: 16px;
     }
 
-    /* 安卓输入法兼容：helper textarea 紧贴可见区底部 */
+    /* 安卓/iOS 输入法兼容：helper textarea 固定在可视区左下角，避免滚动或流式视图下被移出视口导致弹不起键盘 */
     body[data-layout="mobile-portrait"] .xterm .xterm-helpers,
     body[data-layout="mobile-landscape"] .xterm .xterm-helpers {
       top: 0;
@@ -819,12 +965,14 @@
     }
     body[data-layout="mobile-portrait"] .xterm .xterm-helper-textarea,
     body[data-layout="mobile-landscape"] .xterm .xterm-helper-textarea {
+      position: fixed !important;
       left: 0 !important;
       top: auto !important;
       bottom: 0 !important;
       width: 2em !important;
       height: 1.4em !important;
       opacity: 0 !important;
+      pointer-events: none !important;
       z-index: 1 !important;
       font-size: 16px !important;
     }
@@ -898,15 +1046,8 @@
     }
 
     /* ============ 电脑端专属精简 ============ */
-    body[data-layout="desktop"] #aux-mode-switch { display: none; }
     body[data-layout="desktop"] #aux-tracks {
-      flex-direction: column;
-      align-items: stretch;
       gap: 5px;
-    }
-    body[data-layout="desktop"] #keys[hidden],
-    body[data-layout="desktop"] #symbols[hidden] {
-      display: flex;
     }
 
     /* 兜底媒体查询（首屏脚本执行前避免闪烁） */
@@ -1018,11 +1159,21 @@
         </div>
       </aside>
       <main>
+        <div id="alt-tui-banner" hidden>
+          <span>全屏界面（如 agy / tmux），点「原生重绘」按手机屏宽重排</span>
+          <div id="alt-tui-actions">
+            <button id="alt-sync-pty" type="button">原生重绘</button>
+            <button id="alt-fit-width" type="button">适应宽</button>
+            <button id="alt-banner-close" type="button" aria-label="关闭提示">×</button>
+          </div>
+        </div>
+        <button id="screen-load-more" type="button" hidden>↑ 加载更早历史</button>
         <div id="screen"><div id="screen-stage"></div></div>
         <div id="reader" hidden>
           <div id="reader-bar">
-            <span id="reader-info">彩色流式视图（自动换行，可自由选中复制）</span>
+            <span id="reader-info">彩色流式视图（点屏幕直接输入，长按复制）</span>
             <div id="reader-actions">
+              <button id="reader-load-more" type="button" hidden>↑ 更早历史</button>
               <button id="reader-copy" type="button">复制全文</button>
               <button id="reader-refresh" type="button">刷新</button>
             </div>
@@ -1032,6 +1183,17 @@
             <button id="reader-to-term" type="button">切到终端</button>
           </div>
           <pre id="reader-text"></pre>
+        </div>
+        <div id="copy-sheet" hidden>
+          <div id="copy-sheet-bar">
+            <span id="copy-sheet-info">自由选词复制（长按或拖动水滴选中）</span>
+            <div id="copy-sheet-actions">
+              <button id="copy-sheet-selected" type="button">复制所选</button>
+              <button id="copy-sheet-all" type="button">复制全屏</button>
+              <button id="copy-sheet-close" type="button">完成</button>
+            </div>
+          </div>
+          <pre id="copy-sheet-text"></pre>
         </div>
         <button id="exit-immersive" type="button" hidden>退出沉浸</button>
         <button id="jump-bottom" type="button" hidden>↓ 回到最新</button>
@@ -1045,10 +1207,9 @@
       </div>
       <div id="touch-dock">
         <div id="aux-strip">
-          <button id="aux-mode-switch" type="button" title="切换快捷按键与常用符号">符号</button>
           <div id="aux-tracks">
             <div id="keys"></div>
-            <div id="symbols" aria-label="常用符号快捷栏" hidden></div>
+            <div id="symbols" aria-label="常用符号快捷栏"></div>
           </div>
         </div>
         <div id="composer">
@@ -1075,6 +1236,6 @@
     </footer>
   </section>
   <script src="./xterm.js"></script>
-  <script src="./app.js?v=35"></script>
+  <script src="./app.js?v=42"></script>
 </body>
 </html>

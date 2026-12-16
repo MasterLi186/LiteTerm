@@ -202,6 +202,33 @@ pub(crate) fn clear_api_tab_credential_scope(ephemeral_tabs: &mut HashSet<String
 }
 
 impl App {
+    /// 桌面端主动释放指定面板的远程 Web 尺寸接管并立即还原桌面网格宽度。
+    pub(super) fn release_remote_resize_for_pane(&mut self, pane_id: &str) -> bool {
+        if self.remote_resize_overrides.remove(pane_id).is_none() {
+            return false;
+        }
+        let (restore_cols, restore_rows) = self
+            .last_desktop_pane_sizes
+            .get(pane_id)
+            .copied()
+            .unwrap_or_else(|| self.grid_size());
+        if let Some(terminal) = self.terminal_for_pane(pane_id) {
+            terminal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .resize(restore_cols.max(1), restore_rows.max(1));
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+        true
+    }
+
+    /// 桌面端调整窗口尺寸时清空所有远程尺寸接管，交由随后的 sync_terminal_size 统一重算。
+    pub(super) fn release_all_remote_resizes(&mut self) {
+        self.remote_resize_overrides.clear();
+    }
+
     pub(super) fn end_api_pane_stream(&mut self, pane_id: &str) {
         self.remote_resize_overrides.remove(pane_id);
         self.last_desktop_pane_sizes.remove(pane_id);

@@ -731,12 +731,22 @@ impl App {
     /// （例如 kitty keyboard protocol 的按键释放事件）。
     pub(super) fn write_active_terminal_raw(&mut self, input: &str) {
         let index = self.tab_manager.active_idx;
+        let active_pane_id = match self.tab_manager.tabs.get(index) {
+            Some(tab)
+                if tab.tab_type.is_terminal()
+                    && !matches!(tab.tab_type, TabType::Recording { .. }) =>
+            {
+                tab.active_pane_id().to_string()
+            }
+            _ => return,
+        };
+        // 人回到 PC 桌面在终端里敲键盘或粘贴时，自动释放手机/Web 端尺寸接管并恢复桌面满屏宽度。
+        if self.remote_resize_overrides.contains_key(&active_pane_id) {
+            self.release_remote_resize_for_pane(&active_pane_id);
+        }
         let Some(tab) = self.tab_manager.tabs.get_mut(index) else {
             return;
         };
-        if !tab.tab_type.is_terminal() || matches!(tab.tab_type, TabType::Recording { .. }) {
-            return;
-        }
         let terminal = tab.terminal.clone();
         let mut terminal = terminal.lock().unwrap();
         terminal.write_input(input);
@@ -753,12 +763,22 @@ impl App {
             return;
         }
         let index = self.tab_manager.active_idx;
+        let active_pane_id = match self.tab_manager.tabs.get(index) {
+            Some(tab)
+                if tab.tab_type.is_terminal()
+                    && !matches!(tab.tab_type, TabType::Recording { .. }) =>
+            {
+                tab.active_pane_id().to_string()
+            }
+            _ => return,
+        };
+        // 人回到 PC 桌面在终端里敲键盘或粘贴时，自动释放手机/Web 端尺寸接管并恢复桌面满屏宽度。
+        if self.remote_resize_overrides.contains_key(&active_pane_id) {
+            self.release_remote_resize_for_pane(&active_pane_id);
+        }
         let Some(tab) = self.tab_manager.tabs.get_mut(index) else {
             return;
         };
-        if !tab.tab_type.is_terminal() || matches!(tab.tab_type, TabType::Recording { .. }) {
-            return;
-        }
         let terminal = tab.terminal.clone();
         let mut terminal = terminal.lock().unwrap();
         let write = |terminal: &mut terminal::TerminalState| {
@@ -797,15 +817,24 @@ impl App {
             return;
         }
         let index = self.tab_manager.active_idx;
+        let active_pane_id = match self.tab_manager.tabs.get(index) {
+            Some(tab)
+                if tab.tab_type.is_terminal()
+                    && !matches!(tab.tab_type, TabType::Recording { .. }) =>
+            {
+                tab.active_pane_id().to_string()
+            }
+            _ => return,
+        };
+        if self.remote_resize_overrides.contains_key(&active_pane_id) {
+            self.release_remote_resize_for_pane(&active_pane_id);
+        }
         let proxy = self.proxy.clone();
         let Some(tab) = self.tab_manager.tabs.get_mut(index) else {
             return;
         };
-        if !tab.tab_type.is_terminal() || matches!(tab.tab_type, TabType::Recording { .. }) {
-            return;
-        }
         let tab_id = tab.id.clone();
-        let pane_id = tab.active_pane_id().to_string();
+        let pane_id = active_pane_id;
         let session = tab.completion.session().clone();
         let host_scope = adb_history_scope(&tab.tab_type);
         let terminal = tab.terminal.clone();

@@ -275,6 +275,17 @@ impl App {
         });
         let terminal_notice = self.terminal_notice.clone();
         let mut dismiss_terminal_notice = false;
+        let remote_resize_banner = self
+            .tab_manager
+            .active()
+            .filter(|tab| tab.tab_type.is_terminal())
+            .and_then(|tab| {
+                let pane_id = tab.active_pane_id().to_string();
+                let &(_, cols, rows) = self.remote_resize_overrides.get(&pane_id)?;
+                let rect = active_pane_rect?;
+                Some((pane_id, cols, rows, rect))
+            });
+        let mut release_remote_resize_pane: Option<String> = None;
         let mut sidebar_width_commit = None;
         // macOS 窗口带系统红黄绿按钮（is_decorated）；非全屏时它们占住左上角标题栏区域，
         // 侧边栏顶部和（侧边栏隐藏时）标签栏左侧需要让出位置。
@@ -329,6 +340,49 @@ impl App {
                         if ui.button(crate::i18n::tr("知道了").into_owned()).clicked() {
                             dismiss_terminal_notice = true;
                         }
+                    });
+            }
+            if let Some((pane_id, cols, rows, pane_rect)) = remote_resize_banner.as_ref() {
+                let anchor_pos = egui::pos2(
+                    (pane_rect.max.x - 14.0).max(pane_rect.min.x + 12.0),
+                    pane_rect.min.y + 10.0,
+                );
+                egui::Area::new(egui::Id::new("remote_resize_banner"))
+                    .order(egui::Order::Foreground)
+                    .pivot(egui::Align2::RIGHT_TOP)
+                    .fixed_pos(anchor_pos)
+                    .show(ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(egui::Color32::from_rgba_unmultiplied(0x2b, 0x23, 0x16, 238))
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                egui::Color32::from_rgb(0xe0, 0xa4, 0x5a),
+                            ))
+                            .corner_radius(8.0)
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "远程 Web 已接管终端尺寸（{cols}×{rows}）"
+                                        ))
+                                        .size(12.0)
+                                        .color(egui::Color32::from_rgb(0xf4, 0xd3, 0x9e)),
+                                    );
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new("恢复桌面宽度")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(egui::Color32::from_rgb(0x1b, 0x14, 0x0a)),
+                                    )
+                                    .fill(egui::Color32::from_rgb(0xe0, 0xa4, 0x5a))
+                                    .corner_radius(5.0);
+                                    if ui.add(btn).clicked() {
+                                        release_remote_resize_pane = Some(pane_id.clone());
+                                    }
+                                });
+                            });
                     });
             }
             // Sidebar first (claims left space)
@@ -883,6 +937,9 @@ impl App {
             .unwrap_or(false);
         if dismiss_terminal_notice {
             self.terminal_notice = None;
+        }
+        if let Some(pane_id) = release_remote_resize_pane {
+            self.release_remote_resize_for_pane(&pane_id);
         }
         if active_settings_tab || self.has_blocking_dialog() {
             rendered_completion_popup_snapshot = None;

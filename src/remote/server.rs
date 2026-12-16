@@ -602,6 +602,8 @@ struct ReadQuery {
 struct SnapshotQuery {
     pane_id: Option<String>,
     history_lines: Option<usize>,
+    #[serde(default)]
+    compact: Option<String>,
 }
 
 fn clean_pane_id(pane_id: Option<String>) -> Option<String> {
@@ -903,7 +905,14 @@ async fn read_tab(
 /// 避免中转静默丢掉尾部最新内容与 TUI 输入框。
 const TUNNELED_WS_WINDOW_BUDGET_BYTES: usize = 180 * 1024;
 const TUNNELED_WS_SNAPSHOT_MAX_BYTES: usize = 160 * 1024;
-const DIRECT_WS_SNAPSHOT_MAX_BYTES: usize = 512 * 1024;
+const DIRECT_WS_SNAPSHOT_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// HTTP 按需拉取更早历史快照的安全上限（留足余量，兼容公网中转 2 MiB HTTP 响应上限）。
+const HTTP_SNAPSHOT_MAX_BYTES: usize = 1_500_000;
+const TUNNELED_WAKE_DELTA_MAX_BYTES: usize = 96 * 1024;
+/// 必须严格小于 `api::MAX_READ_BYTES`（256 KiB），这样 `read(..., max_delta + 1)` 才能通过
+/// `data.len() > max_delta` 准确判断增量是否超出单次追平阈值，避免静默截断丢尾部输出。
+const DIRECT_WAKE_DELTA_MAX_BYTES: usize = 192 * 1024;
+const _: () = assert!(DIRECT_WAKE_DELTA_MAX_BYTES < api::MAX_READ_BYTES);
 const TUNNELED_RESYNC_QUIET_DELAY: Duration = Duration::from_millis(220);
 const TUNNELED_WINDOW_RESET_MARGIN: Duration = Duration::from_millis(60);
 const WS_OUTBOUND_CHANNEL_CAPACITY: usize = 32;
@@ -1000,8 +1009,12 @@ fn snapshot_to_json(tab_id: &str, pane_id: &str, snap: &api::PaneSnapshot) -> se
         "alt_screen": snap.alt_screen,
         "app_cursor": snap.app_cursor,
         "bracketed_paste": snap.bracketed_paste,
+        "mouse_mode": snap.mouse_mode,
+        "sgr_mouse": snap.sgr_mouse,
         "stream_id": snap.stream_id,
         "cursor": snap.cursor,
+        "history_included": snap.history_included,
+        "history_total": snap.history_total,
         "ansi": snap.ansi,
         "text": snap.text,
     })
@@ -1022,30 +1035,48 @@ fn ws_snapshot_to_json(tab_id: &str, pane_id: &str, snap: &api::PaneSnapshot) ->
         "alt_screen": snap.alt_screen,
         "app_cursor": snap.app_cursor,
         "bracketed_paste": snap.bracketed_paste,
+        "mouse_mode": snap.mouse_mode,
+        "sgr_mouse": snap.sgr_mouse,
         "stream_id": snap.stream_id,
         "cursor": snap.cursor,
+        "history_included": snap.history_included,
+        "history_total": snap.history_total,
         "ansi": snap.ansi,
     })
 }
 
-fn build_ws_snapshot_payload(
+fn build_snapshot_payload_with_limit(
     outputs: &api::OutputRegistry,
     tab_id: &str,
     pane_id: &str,
     requested_history: usize,
     max_bytes: usize,
+    compact: bool,
 ) -> Result<(u64, u64, String), api::ApiError> {
-    let mut candidates = Vec::with_capacity(5);
+    let mut candidates = Vec::with_capacity(12);
     candidates.push(requested_history);
-    for fallback in [200, 80, 20, 0] {
+    for fallback in [6000, 4000, 2500, 1500, 1000, 700, 500, 350, 200, 100, 40, 0] {
         if fallback < requested_history {
             candidates.push(fallback);
         }
     }
+    let encode = |snap: &api::PaneSnapshot| {
+        if compact {
+            ws_snapshot_to_json(tab_id, pane_id, snap).to_string()
+        } else {
+            snapshot_to_json(tab_id, pane_id, snap).to_string()
+        }
+    };
     let mut last_payload = None;
+    let mut last_included: Option<usize> = None;
     for lines in candidates {
+        // 若上一轮已返回全部实际历史（例如实际仅 800 行），跳过所有 >= 800 的候选项避免重复锁表与序列化。
+        if lines > 0 && last_included.is_some_and(|inc| lines >= inc) {
+            continue;
+        }
         let snap = outputs.snapshot(tab_id, pane_id, lines)?;
-        let payload = ws_snapshot_to_json(tab_id, pane_id, &snap).to_string();
+        last_included = Some(snap.history_included);
+        let payload = encode(&snap);
         if payload.len() <= max_bytes || lines == 0 {
             return Ok((snap.stream_id, snap.cursor, payload));
         }
@@ -1055,10 +1086,20 @@ fn build_ws_snapshot_payload(
         Some(item) => Ok(item),
         None => {
             let snap = outputs.snapshot(tab_id, pane_id, 0)?;
-            let payload = ws_snapshot_to_json(tab_id, pane_id, &snap).to_string();
+            let payload = encode(&snap);
             Ok((snap.stream_id, snap.cursor, payload))
         }
     }
+}
+
+fn build_ws_snapshot_payload(
+    outputs: &api::OutputRegistry,
+    tab_id: &str,
+    pane_id: &str,
+    requested_history: usize,
+    max_bytes: usize,
+) -> Result<(u64, u64, String), api::ApiError> {
+    build_snapshot_payload_with_limit(outputs, tab_id, pane_id, requested_history, max_bytes, true)
 }
 
 async fn snapshot_tab(
@@ -1078,8 +1119,29 @@ async fn snapshot_tab(
         .history_lines
         .unwrap_or(api::DEFAULT_SNAPSHOT_HISTORY_LINES)
         .min(api::MAX_SNAPSHOT_HISTORY_LINES);
-    match state.outputs.snapshot(&tab_id, &pane_id, history) {
-        Ok(snap) => json_ok(snapshot_to_json(&tab_id, &pane_id, &snap)),
+    let compact = query.compact.as_deref().is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    });
+    match build_snapshot_payload_with_limit(
+        &state.outputs,
+        &tab_id,
+        &pane_id,
+        history,
+        HTTP_SNAPSHOT_MAX_BYTES,
+        compact,
+    ) {
+        Ok((_, _, body)) => (
+            StatusCode::OK,
+            [(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            )],
+            body,
+        )
+            .into_response(),
         Err(error) => error.into_response(),
     }
 }
@@ -1688,6 +1750,7 @@ async fn run_terminal_ws_core(
     let mut pending_resync: Option<PendingResync> = None;
     let mut client_hidden = false;
     let mut dirty_while_hidden = false;
+    let mut force_snapshot_on_wake = false;
     let mut pending_image: Option<PendingWsImageUpload> = None;
     let image_commit_in_flight = Arc::new(AtomicBool::new(false));
     let ws_owner_id = NEXT_WS_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
@@ -1778,7 +1841,8 @@ async fn run_terminal_ws_core(
                             continue;
                         }
                         if client_hidden {
-                            last_sent_cursor = cursor;
+                            // 后台期间保留 last_sent_cursor 在最后一次真正送达客户端的位置，
+                            // 切回前台时优先用增量追平，避免无谓触发 term.reset() 清空手机端已有回滚历史。
                             dirty_while_hidden = true;
                             continue;
                         }
@@ -1953,6 +2017,7 @@ async fn run_terminal_ws_core(
                         }
                         if client_hidden {
                             dirty_while_hidden = true;
+                            force_snapshot_on_wake = true;
                             continue;
                         }
                         let payload = serde_json::json!({
@@ -1990,6 +2055,7 @@ async fn run_terminal_ws_core(
                     Err(RecvError::Lagged(_)) => {
                         if client_hidden {
                             dirty_while_hidden = true;
+                            force_snapshot_on_wake = true;
                             continue;
                         }
                         if pending_resync
@@ -2053,6 +2119,7 @@ async fn run_terminal_ws_core(
                     WsClientMsg::Resync { history_lines } => {
                         if client_hidden {
                             dirty_while_hidden = true;
+                            force_snapshot_on_wake = true;
                             continue;
                         }
                         utf8.clear();
@@ -2086,14 +2153,86 @@ async fn run_terminal_ws_core(
                             client_hidden = true;
                             if pending_resync.take().is_some() {
                                 dirty_while_hidden = true;
+                                force_snapshot_on_wake = true;
                             }
-                            utf8.clear();
+                            // 手机锁屏或切到后台时自动释放远端尺寸接管，让 PC 桌面立即恢复满屏宽度；
+                            // 手机切回前台时会按需重新发起同步。
+                            if resize_guard.active {
+                                resize_guard.set_active(false);
+                                let _ = state
+                                    .bridge
+                                    .call(api::ApiOperation::ReleaseResize {
+                                        tab_id: tab_id.clone(),
+                                        pane_id: Some(pane_id.clone()),
+                                        owner_id: ws_owner_id,
+                                    })
+                                    .await;
+                                dirty_while_hidden = true;
+                                force_snapshot_on_wake = true;
+                            }
                             continue;
                         }
-                        let needs_snapshot =
-                            dirty_while_hidden || resync || pending_resync.is_some();
+                        let had_dirty = dirty_while_hidden;
+                        let must_snapshot =
+                            force_snapshot_on_wake || resync || pending_resync.is_some();
                         client_hidden = false;
                         dirty_while_hidden = false;
+                        force_snapshot_on_wake = false;
+
+                        if !must_snapshot && had_dirty {
+                            let max_delta = if tunneled {
+                                TUNNELED_WAKE_DELTA_MAX_BYTES
+                            } else {
+                                DIRECT_WAKE_DELTA_MAX_BYTES
+                            };
+                            if let Ok(read) = state.outputs.read(
+                                &tab_id,
+                                &pane_id,
+                                Some(current_stream_id),
+                                Some(last_sent_cursor),
+                                max_delta + 1,
+                            ) {
+                                if !read.truncated
+                                    && read.stream_id == current_stream_id
+                                    && read.data.len() <= max_delta
+                                {
+                                    let text = utf8.push(&read.data);
+                                    if text.is_empty() {
+                                        last_sent_cursor = read.cursor;
+                                        if matches!(
+                                            out_tx.try_send(
+                                                serde_json::json!({ "type": "pong" }).to_string(),
+                                            ),
+                                            Err(mpsc::error::TrySendError::Closed(_))
+                                        ) {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    let payload = serde_json::json!({
+                                        "type": "output",
+                                        "stream_id": current_stream_id,
+                                        "cursor": read.cursor,
+                                        "data": text,
+                                    })
+                                    .to_string();
+                                    let payload_len = payload.len();
+                                    if budget.can_consume(payload_len) {
+                                        match out_tx.try_send(payload) {
+                                            Ok(()) => {
+                                                budget.consume(payload_len);
+                                                last_sent_cursor = read.cursor;
+                                                continue;
+                                            }
+                                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                            Err(mpsc::error::TrySendError::Full(_)) => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let needs_snapshot = must_snapshot || had_dirty;
                         if needs_snapshot {
                             utf8.clear();
                             let lines = history_lines

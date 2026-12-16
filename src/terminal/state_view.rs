@@ -457,15 +457,14 @@ impl TerminalState {
         let cursor_visible = mode.contains(TermMode::SHOW_CURSOR);
         let app_cursor = mode.contains(TermMode::APP_CURSOR);
         let bracketed_paste = mode.contains(TermMode::BRACKETED_PASTE);
+        let mouse_mode = mode.intersects(TermMode::MOUSE_MODE);
+        let sgr_mouse = mode.contains(TermMode::SGR_MOUSE);
         let cursor_point = grid.cursor.point;
         let cursor_row = cursor_point.line.0.clamp(0, rows.saturating_sub(1) as i32) as u16;
         let cursor_col = cursor_point.column.0.min(cols.saturating_sub(1)) as u16;
 
-        let history_take = if alt_screen {
-            0
-        } else {
-            grid.history_size().min(history_lines)
-        };
+        let history_total = if alt_screen { 0 } else { grid.history_size() };
+        let history_take = history_total.min(history_lines);
         let first_line = -(history_take as i32);
         let last_line = rows.saturating_sub(1) as i32;
 
@@ -702,6 +701,16 @@ impl TerminalState {
         } else {
             "\x1b[?2004l"
         });
+        ansi.push_str(if mouse_mode {
+            "\x1b[?1000h"
+        } else {
+            "\x1b[?1000l"
+        });
+        ansi.push_str(if sgr_mouse {
+            "\x1b[?1006h"
+        } else {
+            "\x1b[?1006l"
+        });
         let _ = write!(ansi, "\x1b[{};{}H", cursor_row + 1, cursor_col + 1);
         if cursor_visible {
             ansi.push_str("\x1b[?25h");
@@ -716,8 +725,12 @@ impl TerminalState {
             alt_screen,
             app_cursor,
             bracketed_paste,
+            mouse_mode,
+            sgr_mouse,
             stream_id: self.api_stream_id,
             cursor: self.api_output_cursor,
+            history_included: history_take,
+            history_total,
             ansi,
             text,
         })
